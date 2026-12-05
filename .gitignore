@@ -1,0 +1,7 @@
+site/
+node_modules/
+.env
+*.bat
+contracts/out/
+contracts/cache/
+LISEZMOI.md
