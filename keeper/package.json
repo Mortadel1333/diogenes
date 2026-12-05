@@ -1,0 +1,3 @@
+{ "name": "hip4-keeper", "private": true, "type": "module",
+  "scripts": { "keeper": "node keeper.mjs run", "deploy": "node deploy.mjs" },
+  "dependencies": { "viem": "^2.21.0" } }
