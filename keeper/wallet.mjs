@@ -9,4 +9,6 @@ if (!key) {
   writeFileSync(f, `# Keeper wallet. Keep this file private: never share it, never commit it.\nKEEPER_KEY=${key}\n`);
   console.log('A new keeper wallet was created. Its key is in keeper/.env (make a backup of that file).');
 }
-console.log('\nKeeper address:  ' + privateKeyToAccount(key).address + '\n');
+const address = privateKeyToAccount(key).address;
+writeFileSync(new URL('../keeper-address.txt', import.meta.url), address + '\n'); // public address only
+console.log('\nKeeper address:  ' + address + '\n');
