@@ -28,12 +28,16 @@ console.log(`Price signers: ${signers.join(', ')} (${threshold} must agree)`);
 let usdc = process.env.USDC || USDC_ELYSIUM;
 if (process.env.MOCK_USDC) usdc = await deploy('MockUSDC');
 const feed = await deploy('PriceFeed', [signers, BigInt(threshold)]);
-const exchange = await deploy('OutcomeExchange', [usdc, feed]);
+// where the team's 1% goes: TREASURY in keeper/.env, or the deployer's own address
+const treasury = process.env.TREASURY || account.address;
+if (!isAddress(treasury)) throw new Error('TREASURY in keeper/.env is not an address.');
+console.log(`Team fees go to: ${treasury}`);
+const exchange = await deploy('OutcomeExchange', [usdc, feed, treasury]);
 const parlay = await deploy('Parlay', [exchange]);
 const block = Number(await pub.getBlockNumber());
 
 mkdirSync(new URL('../deployments/', import.meta.url), { recursive: true });
-const out = { chainId: CHAIN_ID, usdc, feed, exchange, parlay, owner: account.address, signers, threshold, block };
+const out = { chainId: CHAIN_ID, usdc, feed, exchange, parlay, owner: account.address, treasury, signers, threshold, block };
 writeFileSync(new URL(`../deployments/${CHAIN_ID}.json`, import.meta.url), JSON.stringify(out, null, 2));
 console.log(`Wrote deployments/${CHAIN_ID}.json`);
 

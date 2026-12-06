@@ -59,6 +59,7 @@ contract ExchangeTest {
     uint256 pkLo;
     uint256 pkHi;
     address lp = address(0x1111);
+    address treasury = address(0x7EA);
     address alice = address(0xA11CE);
     address bob = address(0xB0B);
     uint32 constant ID = 1480;
@@ -79,7 +80,7 @@ contract ExchangeTest {
         address[] memory sg = new address[](2);
         (sg[0], sg[1]) = a1 < a2 ? (a1, a2) : (a2, a1);
         feed = new PriceFeed(sg, 2);
-        ex = new OutcomeExchange(IERC20(address(usdc)), feed);
+        ex = new OutcomeExchange(IERC20(address(usdc)), feed, treasury);
         parlay = new Parlay(ex);
         address[4] memory who = [lp, alice, bob, address(this)];
         for (uint256 i; i < who.length; ++i) {
@@ -133,7 +134,7 @@ contract ExchangeTest {
 
     function _solvent() internal view {
         // every USDC the contract holds is either vault cash or backing for shares
-        uint256 owed = ex.cash();
+        uint256 owed = ex.cash() + ex.teamFees();
         OutcomeExchange.MarketView[] memory ms = ex.markets();
         for (uint256 i; i < ms.length; ++i) owed += ms[i].pairs;
         require(usdc.balanceOf(address(ex)) == owed, "not solvent");
@@ -150,9 +151,9 @@ contract ExchangeTest {
 
     function test_buyPricedAroundHip4() public {
         (uint256 cost, uint256 fee) = ex.quoteBuy(ID, true, 1000e6);
-        // 0.20 plus a little impact, plus 1%
+        // 0.20 plus a little impact, plus 2% (1% vault, 1% team)
         require(cost > 200e6 && cost < 202e6, "cost");
-        require(fee == (cost + 99) / 100, "fee");
+        require(fee == (cost + 49) / 50, "fee");
         vm.prank(alice);
         ex.buy(ID, true, 1000e6, type(uint256).max);
         require(ex.yesOf(ID, alice) == 1000e6, "shares");
@@ -248,6 +249,25 @@ contract ExchangeTest {
         feed.finalize(ID);
         (bool fin, uint256 f) = feed.outcome(ID);
         require(fin && f == 0, "final No");
+    }
+
+    function test_teamFeeIsHalfOfFeesAndNeverVaultCash() public {
+        (uint256 cost, uint256 fee) = ex.quoteBuy(ID, true, 1000e6);
+        uint256 cash0 = ex.cash();
+        vm.prank(alice);
+        ex.buy(ID, true, 1000e6, cost + fee);
+        uint256 team = ex.teamFees();
+        require(team == fee / 2, "half of the fee is the team's");
+        // the vault received the cost and its own half of the fee, and paid for the pairs
+        require(ex.cash() == cash0 + cost + (fee - team) - 1000e6, "vault cash excludes team fees");
+        _solvent();
+        // anyone can send them to the treasury, and only there
+        vm.prank(bob);
+        ex.collectTeamFees();
+        require(usdc.balanceOf(treasury) == team && ex.teamFees() == 0, "collected");
+        vm.expectRevert(OutcomeExchange.Amount.selector);
+        ex.collectTeamFees();
+        _solvent();
     }
 
     function test_signerRotationIsTimelocked() public {
@@ -465,6 +485,12 @@ contract ExchangeTest {
         // the other market still holds nothing for the vault, so everything is withdrawable
         vm.prank(lp);
         ex.withdraw(s);
+        // what is left is the team's share, and it can always be collected
+        uint256 team = ex.teamFees();
+        if (team > 0) {
+            ex.collectTeamFees();
+            require(usdc.balanceOf(treasury) == team, "team fees reach the treasury");
+        }
         require(usdc.balanceOf(address(ex)) < 100, "only rounding dust left");
     }
 }

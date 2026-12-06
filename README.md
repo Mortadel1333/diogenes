@@ -4,7 +4,8 @@ Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 
 - **Priced by HIP-4.** A signer reads each outcome's order-book mid on Hyperliquid and signs it. Every trade carries that signed price onchain, where the contract checks it. No trade can end more than 0.03 away from it, and a signed price expires after two minutes.
 - **Nobody pays to keep prices onchain.** There is no keeper loop. A price reaches the chain inside the trade that needs it.
-- **Fully collateralized.** Every Yes and every No is backed by one USDC held in the exchange. A vault takes the other side of trades and earns the 1% fee.
+- **Fully collateralized.** Every Yes and every No is backed by one USDC held in the exchange. A vault takes the other side of trades.
+- **A 2% fee, split in two.** 1% goes to the vault and its depositors, 1% to the team's treasury, an address fixed at deployment. Both numbers are constants.
 - **No admin.** The exchange has no owner. The band, the two minutes and the fee are constants.
 - **Challengeable results.** The result Hyperliquid published is signed and anyone can bring it onchain; anyone can challenge it once within 24 hours.
 - **Parlays.** 2 to 5 legs, rolled from one market into the next.
@@ -28,7 +29,7 @@ A signed price is an EIP-712 message bound to one chain and one `PriceFeed` addr
 cd contracts && forge test
 ```
 
-18 tests, including signature checks (wrong signer, duplicated signer, edited price, expired price, replay as a replacement result) and a fuzz test that plays 512 random trading histories and checks that every share stays backed and everyone is paid.
+19 tests, including signature checks (wrong signer, duplicated signer, edited price, expired price, replay as a replacement result) and a fuzz test that plays 512 random trading histories and checks that every share stays backed and everyone is paid.
 
 ## Run
 

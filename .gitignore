@@ -1,7 +1,13 @@
 site/
 node_modules/
 .env
+.env.*
+!.env.example
 *.bat
 contracts/out/
 contracts/cache/
 LISEZMOI.md
+vercel-url.txt
+keeper-address.txt
+signer-address.txt
+.vercel/

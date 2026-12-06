@@ -13,7 +13,7 @@ interface IERC20 {
 /// fully collateralized at all times.
 ///
 /// How a trade works: buying n Yes at price p mints n pairs (n Yes + n No, backed by n USDC).
-/// The buyer pays n·p (+1% fee), the vault pays the other n·(1−p) and keeps the n No.
+/// The buyer pays n·p (+2% fee: 1% to the vault, 1% to the team's treasury), the vault pays the other n·(1−p) and keeps the n No.
 /// When the vault holds both sides of a market it merges them back into USDC. So every share
 /// in existence is backed by exactly one USDC locked in this contract, and redemption can
 /// never come up short.
@@ -25,6 +25,8 @@ interface IERC20 {
 /// There is no owner and no admin function. Every rule below is a constant.
 contract OutcomeExchange {
     uint256 public constant FEE_BPS = 100; // 1%, paid to the vault
+    uint256 public constant TEAM_FEE_BPS = 100; // 1%, set aside for the team's treasury
+    uint256 internal constant ALL_FEES_BPS = FEE_BPS + TEAM_FEE_BPS;
     uint256 public constant BAND = 0.03e18;
     uint256 public constant MIN_SIDE_PX = 0.01e18;
     uint256 public constant MAX_SIDE_PX = 0.99e18;
@@ -34,6 +36,10 @@ contract OutcomeExchange {
 
     IERC20 public immutable usdc;
     PriceFeed public immutable feed;
+    /// @notice Where the team's share of the fees goes. Fixed at deployment; it has no other power.
+    address public immutable treasury;
+    /// @notice Team fees set aside and not yet collected. Never counted as vault cash.
+    uint256 public teamFees;
 
     struct Market {
         bool exists;
@@ -62,6 +68,7 @@ contract OutcomeExchange {
     uint256 public depth; // shares; refreshed on vault events and settlements
 
     event MarketCreated(uint32 indexed id, uint64 closeTime, string question);
+    event TeamFeesCollected(uint256 amount);
     event Trade(uint32 indexed id, address indexed user, bool buy, bool yes, uint256 shares, uint256 usdc, uint256 fee);
     event Split(uint32 indexed id, address indexed user, uint256 amount);
     event Merge(uint32 indexed id, address indexed user, uint256 amount);
@@ -84,9 +91,11 @@ contract OutcomeExchange {
     error Amount();
     error TransferFailed();
 
-    constructor(IERC20 usdc_, PriceFeed feed_) {
+    constructor(IERC20 usdc_, PriceFeed feed_, address treasury_) {
+        if (treasury_ == address(0)) revert Amount();
         usdc = usdc_;
         feed = feed_;
+        treasury = treasury_;
     }
 
     // ---------------------------------------------------------------- markets
@@ -132,7 +141,7 @@ contract OutcomeExchange {
         int256 avg = mid + int256((BAND * n) / (2 * depth));
         if (avg < int256(MIN_SIDE_PX) || avg > int256(MAX_SIDE_PX)) revert BandExceeded();
         cost = _mulUp(n, uint256(avg), 1e18);
-        fee = _mulUp(cost, FEE_BPS, 10_000);
+        fee = _mulUp(cost, ALL_FEES_BPS, 10_000);
     }
 
     function quoteSell(uint32 id, bool yes, uint256 n) public view returns (uint256 out, uint256 fee) {
@@ -143,7 +152,7 @@ contract OutcomeExchange {
         int256 avg = mid - int256((BAND * n) / (2 * depth));
         if (avg < int256(MIN_SIDE_PX) || avg > int256(MAX_SIDE_PX)) revert BandExceeded();
         uint256 proceeds = (n * uint256(avg)) / 1e18;
-        fee = _mulUp(proceeds, FEE_BPS, 10_000);
+        fee = _mulUp(proceeds, ALL_FEES_BPS, 10_000);
         out = proceeds - fee;
     }
 
@@ -151,7 +160,7 @@ contract OutcomeExchange {
     function quoteBuyExactIn(uint32 id, bool yes, uint256 amountIn) public view returns (uint256 n) {
         (, int256 mid) = _ref(id, yes);
         if (mid <= 0) revert BandExceeded();
-        uint256 c = (amountIn * 10_000) / (10_000 + FEE_BPS);
+        uint256 c = (amountIn * 10_000) / (10_000 + ALL_FEES_BPS);
         uint256 M = uint256(mid);
         uint256 S = _sqrt(M * M + (2 * BAND * c * 1e18) / depth);
         n = ((S - M) * depth) / BAND;
@@ -190,9 +199,11 @@ contract OutcomeExchange {
     function _fill(uint32 id, bool yes, uint256 n, uint256 cost, uint256 fee, uint256 total) internal {
         Market storage m = mk[id];
         // the vault covers the rest of the n USDC that back the n new pairs
-        if (cash + total < n) revert NoLiquidity();
+        uint256 team = (fee * TEAM_FEE_BPS) / ALL_FEES_BPS;
+        if (cash + total < n + team) revert NoLiquidity();
         _pull(msg.sender, total);
-        cash = cash + total - n;
+        cash = cash + total - n - team;
+        teamFees += team;
         m.pairs += n;
         m.volume += cost;
         if (yes) {
@@ -210,7 +221,8 @@ contract OutcomeExchange {
         uint256 fee;
         (out, fee) = quoteSell(id, yes, n);
         if (out < minOut) revert Slippage();
-        if (out > cash) revert NoLiquidity();
+        uint256 team = (fee * TEAM_FEE_BPS) / ALL_FEES_BPS;
+        if (out + team > cash) revert NoLiquidity();
         Market storage m = mk[id];
         if (yes) {
             if (yesOf[id][msg.sender] < n) revert Balance();
@@ -221,11 +233,21 @@ contract OutcomeExchange {
             noOf[id][msg.sender] -= n;
             m.vNo += n;
         }
-        cash -= out;
+        cash -= out + team;
+        teamFees += team;
         m.volume += out + fee;
         _mergeVault(m);
         _push(msg.sender, out);
         emit Trade(id, msg.sender, false, yes, n, out, fee);
+    }
+
+    /// @notice Anyone can send the team's collected fees to the treasury.
+    function collectTeamFees() external returns (uint256 amount) {
+        amount = teamFees;
+        if (amount == 0) revert Amount();
+        teamFees = 0;
+        _push(treasury, amount);
+        emit TeamFeesCollected(amount);
     }
 
     /// @notice Lock USDC for the same number of Yes and No. Works even while prices are stale.
