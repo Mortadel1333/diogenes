@@ -1,0 +1,123 @@
+// The price signer. Reads HIP-4 from Hyperliquid's public API and signs what it read (EIP-712),
+// for the PriceFeed contract to check. It holds a signing key and nothing else: no funds, no gas.
+// It never signs a value a caller hands it, only what it read itself (or, as a co-signer, a
+// value it has checked against its own reading).
+//   GET  /api/prices                    who am I: signer address, feed, chain
+//   GET  /api/prices?ids=1480,58044     signed Yes mids for the outcomes that have a usable book
+//   GET  /api/prices?result=1480        signed result, once Hyperliquid has settled the outcome
+//   POST /api/prices  {ids,px,observedAt}   co-sign prices another signer produced, if they match
+// Environment: SIGNER_KEY (required), FEED and CHAIN_ID (or a deployment.json next to the site),
+// HL_API (tests only).
+import { privateKeyToAccount } from 'viem/accounts';
+import { parseUnits, isAddress } from 'viem';
+
+const MAX_SPREAD = 0.05, MIN_MID = 0.005, MAX_MID = 0.995;
+const MAX_IDS = 40, COSIGN_PX = 0.01, COSIGN_S = 20;
+const TYPES = {
+  Prices: [{ name: 'ids', type: 'uint32[]' }, { name: 'px', type: 'uint128[]' }, { name: 'observedAt', type: 'uint64' }],
+  Result: [{ name: 'id', type: 'uint32' }, { name: 'fraction', type: 'uint128' }, { name: 'round', type: 'uint8' }],
+};
+
+let account, dom;
+function signer() {
+  if (account) return account;
+  const k = (process.env.SIGNER_KEY || '').trim();
+  if (!/^(0x)?[0-9a-fA-F]{64}$/.test(k)) throw Object.assign(new Error('SIGNER_KEY is not set on this server.'), { code: 503 });
+  return (account = privateKeyToAccount(k.startsWith('0x') ? k : '0x' + k));
+}
+
+async function domain(host) {
+  if (dom) return dom;
+  let feed = process.env.FEED, chainId = Number(process.env.CHAIN_ID || 0);
+  if (!feed || !chainId) {
+    const r = await fetch(`${/^(localhost|127\.)/.test(host) ? 'http' : 'https'}://${host}/deployment.json`).catch(() => null);
+    const j = r && r.ok ? await r.json().catch(() => null) : null;
+    feed = feed || j?.feed; chainId = chainId || Number(j?.chainId || 0);
+  }
+  if (!isAddress(feed || '') || !chainId) throw Object.assign(new Error('The contracts are not deployed yet.'), { code: 503 });
+  return (dom = { name: 'Diogenes PriceFeed', version: '1', chainId, verifyingContract: feed });
+}
+
+async function hl(body) {
+  const r = await fetch(process.env.HL_API || 'https://api.hyperliquid.xyz/info', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  if (!r.ok) throw Object.assign(new Error(`Hyperliquid API ${r.status}`), { code: 502 });
+  return r.json();
+}
+
+// the Yes mid of one outcome, or null when the book cannot be trusted
+async function mid(id) {
+  const b = await hl({ type: 'l2Book', coin: `#${id * 10}` });
+  const bid = b?.levels?.[0]?.[0]?.px, ask = b?.levels?.[1]?.[0]?.px;
+  if (bid == null || ask == null) return null;
+  const lo = Number(bid), hi = Number(ask), m = (lo + hi) / 2;
+  if (!(hi > lo) || hi - lo > MAX_SPREAD || m < MIN_MID || m > MAX_MID) return null;
+  return m;
+}
+const e18 = (x) => parseUnits(x.toFixed(6), 18);
+const parseIds = (s) => [...new Set(String(s || '').split(',').filter((x) => /^\d{1,9}$/.test(x)).map(Number))].sort((a, b) => a - b).slice(0, MAX_IDS);
+
+async function prices(host, ids) {
+  const mids = await Promise.all(ids.map((id) => mid(id).catch(() => null)));
+  const ok = ids.map((id, i) => [id, mids[i]]).filter(([, m]) => m != null);
+  if (!ok.length) return { ids: [], px: [], observedAt: 0, sigs: [], skipped: ids };
+  const msg = { ids: ok.map(([id]) => id), px: ok.map(([, m]) => e18(m)), observedAt: BigInt(Math.floor(Date.now() / 1000)) };
+  const a = signer(), sig = await a.signTypedData({ domain: await domain(host), types: TYPES, primaryType: 'Prices', message: msg });
+  return { ids: msg.ids, px: msg.px.map(String), observedAt: Number(msg.observedAt), sigs: [{ signer: a.address, sig }], skipped: ids.filter((id) => !msg.ids.includes(id)) };
+}
+
+async function cosign(host, body) {
+  const ids = (body.ids || []).map(Number), px = (body.px || []).map((x) => BigInt(x)), at = Number(body.observedAt);
+  if (!ids.length || ids.length > MAX_IDS || ids.length !== px.length || ids.some((x) => !Number.isInteger(x) || x < 0)) throw Object.assign(new Error('Bad request.'), { code: 400 });
+  if (Math.abs(Date.now() / 1000 - at) > COSIGN_S) throw Object.assign(new Error('These prices are too old to co-sign.'), { code: 409 });
+  const mine = await Promise.all(ids.map((id) => mid(id)));
+  for (let i = 0; i < ids.length; i++) {
+    if (mine[i] == null || Math.abs(Number(px[i]) / 1e18 - mine[i]) > COSIGN_PX) throw Object.assign(new Error(`Outcome ${ids[i]}: the price does not match what this signer reads.`), { code: 409 });
+  }
+  const a = signer(), sig = await a.signTypedData({ domain: await domain(host), types: TYPES, primaryType: 'Prices', message: { ids, px, observedAt: BigInt(at) } });
+  return { signer: a.address, sig };
+}
+
+async function result(host, id, round) {
+  const s = await hl({ type: 'settledOutcome', outcome: id });
+  if (s?.settleFraction == null) return { id, settled: false };
+  const fraction = parseUnits(String(s.settleFraction), 18);
+  if (fraction < 0n || fraction > 10n ** 18n) throw Object.assign(new Error('Unexpected result from Hyperliquid.'), { code: 502 });
+  const a = signer(), sig = await a.signTypedData({ domain: await domain(host), types: TYPES, primaryType: 'Result', message: { id, fraction, round } });
+  return { id, settled: true, fraction: String(fraction), round, sigs: [{ signer: a.address, sig }] };
+}
+
+export default async function handler(req, res) {
+  const send = (code, body, cache) => {
+    res.statusCode = code;
+    res.setHeader('content-type', 'application/json');
+    res.setHeader('access-control-allow-origin', '*');
+    res.setHeader('access-control-allow-headers', 'content-type');
+    res.setHeader('cache-control', cache || 'no-store');
+    res.end(JSON.stringify(body));
+  };
+  try {
+    if (req.method === 'OPTIONS') return send(204, {});
+    const host = req.headers.host || '', q = new URL(req.url, 'http://x').searchParams;
+    if (req.method === 'POST') {
+      let body = req.body;
+      if (body == null) { let raw = ''; for await (const c of req) { raw += c; if (raw.length > 20000) throw Object.assign(new Error('Too large.'), { code: 413 }); } body = raw; }
+      if (typeof body === 'string') body = JSON.parse(body || '{}');
+      return send(200, await cosign(host, body));
+    }
+    if (req.method !== 'GET') return send(405, { error: 'GET or POST.' });
+    if (q.has('result')) {
+      const id = Number(q.get('result')), round = q.get('round') === '1' ? 1 : 0;
+      if (!Number.isInteger(id) || id < 0) return send(400, { error: 'Bad outcome id.' });
+      return send(200, await result(host, id, round), 'public, s-maxage=30, max-age=0');
+    }
+    if (q.has('ids')) {
+      const ids = parseIds(q.get('ids'));
+      if (!ids.length) return send(400, { error: 'No outcome ids.' });
+      return send(200, await prices(host, ids), 'public, s-maxage=8, max-age=0');
+    }
+    const d = await domain(host);
+    return send(200, { signer: signer().address, feed: d.verifyingContract, chainId: d.chainId });
+  } catch (e) {
+    return send(e.code || 500, { error: e.code ? e.message : 'Signer error.' });
+  }
+}

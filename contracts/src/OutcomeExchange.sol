@@ -461,4 +461,20 @@ contract OutcomeExchange {
             y = (x / y + y) >> 1;
         }
     }
+
+    /// @notice Submit signed prices to the feed, then run one call on this contract, in one
+    /// transaction. `call` is any function of this contract, encoded; it runs as the caller.
+    function withPrices(uint32[] calldata ids, uint128[] calldata px, uint64 observedAt, bytes calldata sigs, bytes calldata call)
+        external
+        returns (bytes memory out)
+    {
+        feed.post(ids, px, observedAt, sigs);
+        bool ok;
+        (ok, out) = address(this).delegatecall(call);
+        if (!ok) {
+            assembly {
+                revert(add(out, 32), mload(out))
+            }
+        }
+    }
 }

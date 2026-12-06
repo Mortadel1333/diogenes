@@ -1,58 +1,50 @@
 # Diogenes
 
-Yes/No markets on Hyperliquid's HIP-4 outcomes, traded on Elysium at the HIP-4 price.
+Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 
-Diogenes carried a lamp in daylight, looking for an honest man. This exchange is built so you
-do not have to take anyone's word: every price sits next to the HIP-4 price it copies, every
-share is backed by one USDC held in the contract, and the rules cannot be changed by anyone.
+- **Priced by HIP-4.** A signer reads each outcome's order-book mid on Hyperliquid and signs it. Every trade carries that signed price onchain, where the contract checks it. No trade can end more than 0.03 away from it, and a signed price expires after two minutes.
+- **Nobody pays to keep prices onchain.** There is no keeper loop. A price reaches the chain inside the trade that needs it.
+- **Fully collateralized.** Every Yes and every No is backed by one USDC held in the exchange. A vault takes the other side of trades and earns the 1% fee.
+- **No admin.** The exchange has no owner. The band, the two minutes and the fee are constants.
+- **Challengeable results.** The result Hyperliquid published is signed and anyone can bring it onchain; anyone can challenge it once within 24 hours.
+- **Parlays.** 2 to 5 legs, rolled from one market into the next.
 
-## How it works
+## Layout
 
-- **Same outcomes as HIP-4.** A market uses HIP-4's own outcome id.
-- **Priced at HIP-4.** A keeper posts the mid of the Yes order book from Hyperliquid's public API.
-  No trade may end more than 0.03 away from it. A price older than 15 minutes pauses trading.
-- **Fully collateralized.** Buying n shares mints n Yes + n No backed by n USDC. The buyer pays
-  the price of their side, the vault pays the rest and keeps the other side. When the vault holds
-  both sides it merges them back into USDC. Redemption can never come up short.
-- **A vault anyone can fund.** It takes the other side of trades, earns the 1% fee, and carries
-  the outcome risk. Its position in one market is capped at a tenth of its value.
-- **Results from Hyperliquid.** The keeper posts the published result. Anyone can challenge a
-  posting once within 24 hours; then anyone can finalize and settle.
-- **Parlays.** 2 to 5 legs; winnings roll into the next leg under a price limit.
-
-## Contracts
-
-| Contract | Role |
+| Folder | What |
 | --- | --- |
-| `PriceFeed.sol` | HIP-4 prices and results, challenge window, timelocked keeper rotation |
-| `OutcomeExchange.sol` | Markets, trading, split/merge, settlement, vault. No owner, no admin function |
-| `Parlay.sol` | Rolling parlays on top of the exchange |
+| `contracts/` | `PriceFeed.sol`, `OutcomeExchange.sol`, `Parlay.sol`, and the Foundry tests |
+| `signer/` | The price signer: reads Hyperliquid's public API, signs EIP-712 messages. Runs as a serverless function |
+| `keeper/` | Admin tool: deploys, lists HIP-4 outcomes, opens markets, settles |
+| `abi/` | Compiled ABIs and bytecode used by the tools |
+
+## What a signature can and cannot do
+
+A signed price is an EIP-712 message bound to one chain and one `PriceFeed` address. The contract accepts it for two minutes, never lets an older price replace a newer one, and requires `threshold` distinct signers (set at deployment, so one leaked key is not enough when it is above 1). The signer holds no funds and sends no transactions. Replacing the signer set takes a two-day onchain notice.
+
+## Test
 
 ```
 cd contracts && forge test
 ```
 
-16 tests, including a fuzz test that plays random trading histories and checks that the
-contract's USDC always equals vault cash plus the backing of every outstanding share.
+18 tests, including signature checks (wrong signer, duplicated signer, edited price, expired price, replay as a replacement result) and a fuzz test that plays 512 random trading histories and checks that every share stays backed and everyone is paid.
 
-## Keeper
+## Run
 
 ```
 cd keeper && npm install
-node wallet.mjs            # creates keeper/.env on your machine
-node deploy.mjs            # deploys the three contracts
-node keeper.mjs list       # live HIP-4 outcomes
-node keeper.mjs add 1480   # open a market for an outcome
-node keeper.mjs run        # keep prices and results flowing
+cp .env.example .env      # deployer key, signer address(es), signer URL
+node deploy.mjs           # deploys the three contracts
+node keeper.mjs list      # HIP-4 outcomes you can mirror
+node keeper.mjs add 1480  # open the market, with a signed price
+node keeper.mjs settle    # carry over results, finalize, settle
 ```
 
-## What you still trust
+The signer needs `SIGNER_KEY` in its environment, and `FEED` and `CHAIN_ID` (or a `deployment.json` served next to it): `cd signer && npm install && node serve.mjs`.
 
-Elysium cannot read HyperCore directly yet, so the keeper is trusted to copy HIP-4 prices and
-results faithfully. It cannot touch funds or change rules, its postings are public and can be
-compared with Hyperliquid at any time, and replacing it takes a two-day onchain notice.
+## What you trust
 
-The contracts are **not audited**. Independent project, not affiliated with Hyperliquid,
-Kinetiq or Elysium.
+Elysium cannot read HyperCore directly yet, so the signer is trusted to sign what Hyperliquid shows. It cannot touch funds or change rules, and replacing it takes a two-day onchain notice. When Elysium's HyperCore read is live, the feed can read prices itself and the signer goes away. The contracts are not audited.
 
-MIT license.
+Independent project, not affiliated with Hyperliquid, Kinetiq or Elysium. MIT license.

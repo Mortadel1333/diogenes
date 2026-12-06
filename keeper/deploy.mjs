@@ -1,8 +1,9 @@
 // Deploys PriceFeed, OutcomeExchange and Parlay, then writes deployments/<chainId>.json
-// (the app and the keeper both read it).
+// and site/deployment.json (the app and the price signer both read it).
 //   Elysium:  npm run deploy
 //   Local:    RPC_URL=http://127.0.0.1:8545 CHAIN_ID=31337 MOCK_USDC=1 npm run deploy
 import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { isAddress } from 'viem';
 import { clients, load, CHAIN_ID, RPC, HL_API } from './common.mjs';
 
 const USDC_ELYSIUM = '0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65';
@@ -17,31 +18,29 @@ async function deploy(name, args = []) {
   return rc.contractAddress;
 }
 
-console.log(`Deployer and keeper: ${account.address} on chain ${CHAIN_ID}`);
-if (existsSync(new URL(`../deployments/${CHAIN_ID}.json`, import.meta.url)) && !process.env.FORCE) {
-  console.log(`Already deployed (deployments/${CHAIN_ID}.json exists). Set FORCE=1 to deploy a fresh copy.`);
-  process.exit(0);
-}
-for (let waited = false; (await pub.getBalance({ address: account.address })) === 0n; waited = true) {
-  if (!waited) console.log(`\nThis wallet has no HYPE for gas yet.\nSend a little HYPE on Elysium to ${account.address}\nWaiting for it to arrive...`);
-  await new Promise((r) => setTimeout(r, 8000));
-}
+// who signs prices: SIGNERS=0xabc,0xdef (addresses, not keys) and THRESHOLD (how many must agree)
+const signers = (process.env.SIGNERS || '').split(',').map((x) => x.trim()).filter(Boolean)
+  .sort((a, b) => (a.toLowerCase() < b.toLowerCase() ? -1 : 1));
+const threshold = Number(process.env.THRESHOLD || signers.length);
+if (!signers.length || signers.some((a) => !isAddress(a))) throw new Error('Set SIGNERS in keeper/.env: the address(es) your price signer shows (see LISEZMOI).');
+console.log(`Deployer and owner: ${account.address} on chain ${CHAIN_ID}`);
+console.log(`Price signers: ${signers.join(', ')} (${threshold} must agree)`);
 let usdc = process.env.USDC || USDC_ELYSIUM;
 if (process.env.MOCK_USDC) usdc = await deploy('MockUSDC');
-const feed = await deploy('PriceFeed', [account.address]);
+const feed = await deploy('PriceFeed', [signers, BigInt(threshold)]);
 const exchange = await deploy('OutcomeExchange', [usdc, feed]);
 const parlay = await deploy('Parlay', [exchange]);
 const block = Number(await pub.getBlockNumber());
 
 mkdirSync(new URL('../deployments/', import.meta.url), { recursive: true });
-const out = { chainId: CHAIN_ID, usdc, feed, exchange, parlay, keeper: account.address, block };
+const out = { chainId: CHAIN_ID, usdc, feed, exchange, parlay, owner: account.address, signers, threshold, block };
 writeFileSync(new URL(`../deployments/${CHAIN_ID}.json`, import.meta.url), JSON.stringify(out, null, 2));
 console.log(`Wrote deployments/${CHAIN_ID}.json`);
 
 // the app reads this file
 const site = new URL('../site/', import.meta.url);
 if (existsSync(site)) {
-  const app = { ...out, rpc: RPC, hlApi: HL_API, name: CHAIN_ID === 99901 ? 'Elysium' : 'Local test chain', explorer: CHAIN_ID === 99901 ? 'https://elysium.kinetiq.xyz' : '' };
+  const app = { ...out, signer: process.env.SIGNER_PATH || 'api/prices', rpc: RPC, hlApi: HL_API, name: CHAIN_ID === 99901 ? 'Elysium' : 'Local test chain', explorer: CHAIN_ID === 99901 ? 'https://elysium.kinetiq.xyz' : '' };
   writeFileSync(new URL('deployment.json', site), JSON.stringify(app, null, 2));
   console.log('Wrote site/deployment.json');
 }
