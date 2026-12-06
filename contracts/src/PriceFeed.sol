@@ -1,22 +1,34 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-/// @notice HIP-4 data on Elysium. A keeper posts each outcome's Yes mid from Hyperliquid's
-/// order book, and the result Hyperliquid publishes. Elysium cannot read HyperCore directly
-/// yet, so the keeper is trusted; everything it posts is public and bounded:
+/// @notice HIP-4 data on Elysium, brought onchain by whoever needs it.
+/// Independent signers read each outcome's Yes mid from Hyperliquid's order book and sign it
+/// offchain. Anyone (in practice the trader, in the same transaction as the trade) submits the
+/// signed price; the contract checks the signatures. Nobody pays to keep prices onchain.
+/// What a signed message can do is bounded:
+///  - it is bound to this chain and this contract (EIP-712), and to one moment in time;
 ///  - a price older than MAX_AGE is not "fresh", and trading stops;
-///  - a result opens a challenge window; a challenge cancels it once, and the keeper must repost;
-///  - the keeper can only be replaced through a 2-day timelock, announced onchain.
+///  - an older price can never replace a newer one;
+///  - THRESHOLD distinct signers must agree, so one leaked key is not enough when THRESHOLD > 1;
+///  - a result opens a challenge window; a challenge cancels it once, and the replacement
+///    needs both the signers and the owner;
+///  - the signer set can only be replaced through a 2-day timelock, announced onchain.
 contract PriceFeed {
-    uint256 public constant MAX_AGE = 900; // 15 minutes
+    uint256 public constant MAX_AGE = 120; // 2 minutes
+    uint256 public constant MAX_SKEW = 5; // a signer's clock may run this far ahead of the chain
     uint256 public constant CHALLENGE_WINDOW = 1 days;
-    uint256 public constant KEEPER_TIMELOCK = 2 days;
+    uint256 public constant SIGNER_TIMELOCK = 2 days;
     uint256 public constant MIN_PX = 0.005e18;
     uint256 public constant MAX_PX = 0.995e18;
 
+    bytes32 public constant PRICES_TYPEHASH = keccak256("Prices(uint32[] ids,uint128[] px,uint64 observedAt)");
+    bytes32 public constant RESULT_TYPEHASH = keccak256("Result(uint32 id,uint128 fraction,uint8 round)");
+    bytes32 public immutable DOMAIN_SEPARATOR;
+    uint256 internal constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
+
     struct Ref {
         uint128 px; // Yes price, 1e18
-        uint64 observedAt; // when the keeper read Hyperliquid
+        uint64 observedAt; // when the signers read Hyperliquid
         uint64 postedAt;
     }
 
@@ -25,14 +37,18 @@ contract PriceFeed {
         uint64 postedAt;
         bool posted;
         bool challenged; // the first posting was challenged
-        bool reposted; // the keeper posted a replacement, which cannot be challenged
+        bool reposted; // a replacement was posted, which cannot be challenged
         bool finalized;
     }
 
     address public owner;
-    address public keeper;
-    address public pendingKeeper;
-    uint64 public pendingKeeperAt;
+    address[] internal signerList;
+    mapping(uint256 => mapping(address => bool)) internal signerIn; // epoch => signer
+    uint256 public epoch;
+    uint256 public threshold;
+    address[] internal pendingSigners;
+    uint256 public pendingThreshold;
+    uint64 public pendingSignersAt;
 
     mapping(uint32 => Ref) internal refs;
     mapping(uint32 => Result) public results;
@@ -41,38 +57,72 @@ contract PriceFeed {
     event ResultPosted(uint32 indexed id, uint256 fraction, bool replacement);
     event ResultChallenged(uint32 indexed id, address indexed by);
     event ResultFinalized(uint32 indexed id, uint256 fraction);
-    event KeeperProposed(address keeper, uint64 effectiveAt);
-    event KeeperChanged(address keeper);
+    event SignersProposed(address[] signers, uint256 threshold, uint64 effectiveAt);
+    event SignersChanged(address[] signers, uint256 threshold);
     event OwnerChanged(address owner);
 
-    error NotKeeper();
     error NotOwner();
     error BadInput();
     error BadTime();
     error BadPrice();
+    error BadSignature();
     error WrongState();
 
-    modifier onlyKeeper() {
-        if (msg.sender != keeper) revert NotKeeper();
-        _;
+    constructor(address[] memory signers_, uint256 threshold_) {
+        owner = msg.sender;
+        DOMAIN_SEPARATOR = keccak256(
+            abi.encode(
+                keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+                keccak256("Diogenes PriceFeed"),
+                keccak256("1"),
+                block.chainid,
+                address(this)
+            )
+        );
+        _setSigners(signers_, threshold_);
     }
 
-    constructor(address keeper_) {
-        owner = msg.sender;
-        keeper = keeper_;
-        emit KeeperChanged(keeper_);
+    // ---------------- signatures ----------------
+
+    /// @dev sigs holds 65-byte signatures (r, s, v), ordered by signer address ascending.
+    function _check(bytes32 structHash, bytes calldata sigs) internal view {
+        uint256 n = sigs.length / 65;
+        if (sigs.length % 65 != 0 || n < threshold) revert BadSignature();
+        bytes32 digest = keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR, structHash));
+        address last;
+        for (uint256 i; i < n; ++i) {
+            bytes32 r = bytes32(sigs[i * 65:i * 65 + 32]);
+            bytes32 s = bytes32(sigs[i * 65 + 32:i * 65 + 64]);
+            uint8 v = uint8(sigs[i * 65 + 64]);
+            if (uint256(s) > HALF_N || (v != 27 && v != 28)) revert BadSignature();
+            address a = ecrecover(digest, v, r, s);
+            if (a == address(0) || a <= last || !signerIn[epoch][a]) revert BadSignature();
+            last = a;
+        }
+    }
+
+    function signers() external view returns (address[] memory) {
+        return signerList;
     }
 
     // ---------------- prices ----------------
 
+    /// @notice Anyone can submit prices the signers signed. A price that is not newer than the
+    /// stored one is skipped, so two traders submitting at once do not make each other fail.
     /// @param px Yes prices in 1e18, each between 0.005 and 0.995.
-    function post(uint32[] calldata ids, uint128[] calldata px, uint64 observedAt) external onlyKeeper {
+    function post(uint32[] calldata ids, uint128[] calldata px, uint64 observedAt, bytes calldata sigs) external {
         if (ids.length != px.length || ids.length == 0) revert BadInput();
-        if (observedAt > block.timestamp || observedAt + MAX_AGE < block.timestamp) revert BadTime();
+        if (observedAt > block.timestamp + MAX_SKEW || observedAt + MAX_AGE < block.timestamp) revert BadTime();
+        _check(
+            keccak256(
+                abi.encode(PRICES_TYPEHASH, keccak256(abi.encodePacked(ids)), keccak256(abi.encodePacked(px)), observedAt)
+            ),
+            sigs
+        );
         for (uint256 i; i < ids.length; ++i) {
             if (px[i] < MIN_PX || px[i] > MAX_PX) revert BadPrice();
             Ref storage r = refs[ids[i]];
-            if (observedAt < r.observedAt) revert BadTime();
+            if (observedAt <= r.observedAt) continue;
             r.px = px[i];
             r.observedAt = observedAt;
             r.postedAt = uint64(block.timestamp);
@@ -90,20 +140,20 @@ contract PriceFeed {
 
     // ---------------- results ----------------
 
-    function postResult(uint32 id, uint128 fraction) external onlyKeeper {
+    /// @notice Anyone can submit the result the signers signed (round 0). After a challenge, the
+    /// replacement (round 1) also has to be sent by the owner, and cannot be challenged.
+    function postResult(uint32 id, uint128 fraction, bytes calldata sigs) external {
         if (fraction > 1e18) revert BadInput();
         Result storage r = results[id];
-        if (r.finalized) revert WrongState();
+        if (r.finalized || r.posted) revert WrongState(); // a live posting can only be replaced after a challenge
         bool replacement;
-        if (!r.posted) {
-            if (r.challenged) {
-                if (r.reposted) revert WrongState();
-                r.reposted = true;
-                replacement = true;
-            }
-        } else {
-            revert WrongState(); // a live posting can only be replaced after a challenge
+        if (r.challenged) {
+            if (r.reposted) revert WrongState();
+            if (msg.sender != owner) revert NotOwner();
+            r.reposted = true;
+            replacement = true;
         }
+        _check(keccak256(abi.encode(RESULT_TYPEHASH, id, fraction, replacement ? uint8(1) : uint8(0))), sigs);
         r.posted = true;
         r.fraction = fraction;
         r.postedAt = uint64(block.timestamp);
@@ -111,7 +161,7 @@ contract PriceFeed {
     }
 
     /// @notice Anyone can challenge a first posting once, inside the window. It cancels the posting;
-    /// the keeper then posts a replacement that cannot be challenged.
+    /// the owner then submits a signed replacement that cannot be challenged.
     function challenge(uint32 id) external {
         Result storage r = results[id];
         if (!r.posted || r.challenged || r.finalized) revert WrongState();
@@ -134,21 +184,37 @@ contract PriceFeed {
         return (r.finalized, r.fraction);
     }
 
-    // ---------------- keeper rotation, timelocked ----------------
+    // ---------------- signer rotation, timelocked ----------------
 
-    function proposeKeeper(address k) external {
-        if (msg.sender != owner) revert NotOwner();
-        pendingKeeper = k;
-        pendingKeeperAt = uint64(block.timestamp + KEEPER_TIMELOCK);
-        emit KeeperProposed(k, pendingKeeperAt);
+    function _setSigners(address[] memory list, uint256 threshold_) internal {
+        if (list.length == 0 || threshold_ == 0 || threshold_ > list.length) revert BadInput();
+        ++epoch;
+        address last;
+        for (uint256 i; i < list.length; ++i) {
+            if (list[i] <= last) revert BadInput(); // ascending, no duplicates, no zero address
+            last = list[i];
+            signerIn[epoch][list[i]] = true;
+        }
+        signerList = list;
+        threshold = threshold_;
+        emit SignersChanged(list, threshold_);
     }
 
-    function acceptKeeper() external {
-        if (pendingKeeperAt == 0 || block.timestamp < pendingKeeperAt) revert BadTime();
-        keeper = pendingKeeper;
-        pendingKeeper = address(0);
-        pendingKeeperAt = 0;
-        emit KeeperChanged(keeper);
+    function proposeSigners(address[] calldata list, uint256 threshold_) external {
+        if (msg.sender != owner) revert NotOwner();
+        if (list.length == 0 || threshold_ == 0 || threshold_ > list.length) revert BadInput();
+        pendingSigners = list;
+        pendingThreshold = threshold_;
+        pendingSignersAt = uint64(block.timestamp + SIGNER_TIMELOCK);
+        emit SignersProposed(list, threshold_, pendingSignersAt);
+    }
+
+    function acceptSigners() external {
+        if (pendingSignersAt == 0 || block.timestamp < pendingSignersAt) revert BadTime();
+        _setSigners(pendingSigners, pendingThreshold);
+        delete pendingSigners;
+        pendingThreshold = 0;
+        pendingSignersAt = 0;
     }
 
     function transferOwnership(address o) external {

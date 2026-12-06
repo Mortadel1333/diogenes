@@ -1,27 +1,12 @@
-// The keeper: copies HIP-4 prices and results from Hyperliquid to the PriceFeed on Elysium.
+// Market admin. Nothing here runs in a loop: prices reach the chain with each trade,
+// signed by the price signer. This tool lists markets and helps settle them.
 //   node keeper.mjs list [text]        HIP-4 outcomes you can mirror (filter by text)
-//   node keeper.mjs add <id> [...ids]  post the price, then open the market
-//   node keeper.mjs run                loop: prices, results, finalize, settle
-//   node keeper.mjs once               one pass of the loop
-import { parseUnits } from 'viem';
-import { clients, deployment, load, hl } from './common.mjs';
-
-const MAX_SPREAD = 0.05, MIN_MID = 0.005, MAX_MID = 0.995;
-const MOVE = 0.005, REPOST_S = 480, LOOP_MS = Number(process.env.LOOP_MS || 20000);
+//   node keeper.mjs add <id> [...ids]  open a market (one transaction each)
+//   node keeper.mjs settle             carry over results, finalize and settle what is due
+import { encodeFunctionData } from 'viem';
+import { clients, deployment, load, hl, signed, packSigs } from './common.mjs';
 
 const feedAbi = load('PriceFeed').abi, exAbi = load('OutcomeExchange').abi;
-
-// ---------- Hyperliquid ----------
-export async function mid(id) {
-  const b = await hl({ type: 'l2Book', coin: `#${id * 10}` });
-  const bid = b?.levels?.[0]?.[0]?.px, ask = b?.levels?.[1]?.[0]?.px;
-  if (bid == null || ask == null) return { skip: 'no bid or no ask' };
-  const lo = Number(bid), hi = Number(ask);
-  if (hi - lo > MAX_SPREAD) return { skip: `spread ${(hi - lo).toFixed(3)} wider than ${MAX_SPREAD}` };
-  const m = (lo + hi) / 2;
-  if (m < MIN_MID || m > MAX_MID) return { skip: `mid ${m} outside ${MIN_MID} to ${MAX_MID}` };
-  return { mid: m };
-}
 
 const kv = (d) => Object.fromEntries((d || '').split('|').map((p) => { const i = p.indexOf(':'); return [p.slice(0, i), p.slice(i + 1)]; }));
 const ts = (s) => { // 20261113-0600, UTC
@@ -51,8 +36,6 @@ export function describe(o, meta) {
   return { q: clean(o.name) + (o.description ? ` (${o.description})` : ''), close: ts(d.expiry) || ts(d.time) || ts(d.resolutionDeadline) };
 }
 
-// ---------- chain ----------
-const e18 = (x) => parseUnits(x.toFixed(6), 18);
 async function send(c, address, abi, functionName, args) {
   const hash = await c.wallet.writeContract({ address, abi, functionName, args });
   const rc = await c.pub.waitForTransactionReceipt({ hash });
@@ -60,56 +43,31 @@ async function send(c, address, abi, functionName, args) {
   return hash;
 }
 
-async function postPrices(c, dep, items) {
-  if (!items.length) return;
-  const now = Number((await c.pub.getBlock()).timestamp);
-  for (let i = 0; i < items.length; i += 64) {
-    const part = items.slice(i, i + 64);
-    const h = await send(c, dep.feed, feedAbi, 'post', [part.map((x) => x.id), part.map((x) => e18(x.mid)), BigInt(now)]);
-    console.log(`posted ${part.length} price(s): ${part.map((x) => `${x.id}=${x.mid.toFixed(4)}`).join(' ')}  ${h}`);
-  }
-}
-
-export async function pass(c, dep) {
+export async function settlePass(c, dep) {
   const ms = await c.pub.readContract({ address: dep.exchange, abi: exAbi, functionName: 'markets' });
   const now = Number((await c.pub.getBlock()).timestamp);
-  const toPost = [];
+  const win = Number(await c.pub.readContract({ address: dep.feed, abi: feedAbi, functionName: 'CHALLENGE_WINDOW' }));
   for (const m of ms) {
-    if (m.settled) continue;
+    if (m.settled || now < Number(m.closeTime)) continue;
     const id = m.id;
-    if (now < Number(m.closeTime)) {
-      let r;
-      try { r = await mid(id); } catch (e) { console.log(`${id}: ${e.message}`); continue; }
-      if (r.skip) { console.log(`${id}: skipped, ${r.skip}`); continue; }
-      const last = Number(m.hip4Px) / 1e18, age = now - Number(m.observedAt);
-      if (Math.abs(r.mid - last) >= MOVE || age >= REPOST_S) toPost.push({ id, mid: r.mid });
-      continue;
-    }
-    // closed: carry the result over
-    const res = await c.pub.readContract({ address: dep.feed, abi: feedAbi, functionName: 'results', args: [id] });
-    const [fraction, postedAt, posted, , , finalized] = res;
+    const [fraction, postedAt, posted, challenged, , finalized] = await c.pub.readContract({ address: dep.feed, abi: feedAbi, functionName: 'results', args: [id] });
     if (!posted && !finalized) {
-      let s;
-      try { s = await hl({ type: 'settledOutcome', outcome: id }); } catch { continue; }
-      if (s?.settleFraction == null) continue; // Hyperliquid has not settled it yet
-      const h = await send(c, dep.feed, feedAbi, 'postResult', [id, parseUnits(String(s.settleFraction), 18)]);
-      console.log(`${id}: result ${s.settleFraction} posted (${s.details || ''})  ${h}`);
+      const r = await signed(`result=${id}${challenged ? '&round=1' : ''}`);
+      if (!r.settled) { console.log(`${id}: Hyperliquid has not settled it yet`); continue; }
+      const h = await send(c, dep.feed, feedAbi, 'postResult', [id, BigInt(r.fraction), packSigs(r.sigs)]);
+      console.log(`${id}: result ${Number(r.fraction) / 1e18} posted${challenged ? ' (replacement)' : ''}  ${h}`);
     } else if (posted && !finalized) {
-      const win = Number(await c.pub.readContract({ address: dep.feed, abi: feedAbi, functionName: 'CHALLENGE_WINDOW' }));
-      if (now > Number(postedAt) + win) {
-        await send(c, dep.feed, feedAbi, 'finalize', [id]);
-        await send(c, dep.exchange, exAbi, 'settle', [id]);
-        console.log(`${id}: finalized and settled at ${Number(fraction) / 1e18}`);
-      }
-    } else if (finalized) {
+      if (now <= Number(postedAt) + win) { console.log(`${id}: in its challenge window`); continue; }
+      await send(c, dep.feed, feedAbi, 'finalize', [id]);
+      await send(c, dep.exchange, exAbi, 'settle', [id]);
+      console.log(`${id}: finalized and settled at ${Number(fraction) / 1e18}`);
+    } else {
       await send(c, dep.exchange, exAbi, 'settle', [id]);
       console.log(`${id}: settled`);
     }
   }
-  await postPrices(c, dep, toPost);
 }
 
-// ---------- CLI ----------
 const [cmd, ...args] = process.argv.slice(2);
 if (cmd === 'list') {
   const meta = await hl({ type: 'outcomeMeta' });
@@ -127,19 +85,15 @@ if (cmd === 'list') {
     if (!o) { console.log(`${id}: not a live HIP-4 outcome`); continue; }
     const d = describe(o, meta);
     if (!d.close) { console.log(`${id}: no close time in the metadata, skipped`); continue; }
-    const r = await mid(id);
-    if (r.skip) { console.log(`${id}: ${r.skip}, not listed`); continue; }
-    await postPrices(c, dep, [{ id, mid: r.mid }]);
-    await send(c, dep.exchange, exAbi, 'createMarket', [id, BigInt(d.close), d.q]);
+    const p = await signed(`ids=${id}`);
+    if (!p.ids.includes(id)) { console.log(`${id}: no usable HIP-4 book right now (empty or too wide), not listed`); continue; }
+    const call = encodeFunctionData({ abi: exAbi, functionName: 'createMarket', args: [id, BigInt(d.close), d.q] });
+    await send(c, dep.exchange, exAbi, 'withPrices', [p.ids, p.px.map(BigInt), BigInt(p.observedAt), packSigs(p.sigs), call]);
     console.log(`${id}: market open: ${d.q}`);
   }
-} else if (cmd === 'run' || cmd === 'once') {
+} else if (cmd === 'settle') {
   const c = clients(), dep = deployment();
-  console.log(`keeper ${c.account.address}, exchange ${dep.exchange}`);
-  do {
-    try { await pass(c, dep); } catch (e) { console.error('pass failed:', e.shortMessage || e.message); }
-    if (cmd === 'run') await new Promise((r) => setTimeout(r, LOOP_MS));
-  } while (cmd === 'run');
+  await settlePass(c, dep);
 } else if (cmd) {
-  console.log('Commands: list [text] | add <id> [...ids] | run | once');
+  console.log('Commands: list [text] | add <id> [...ids] | settle');
 }

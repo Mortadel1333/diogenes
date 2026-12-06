@@ -13,6 +13,8 @@ interface Vm {
     function expectRevert(bytes4) external;
     function expectRevert() external;
     function assume(bool) external;
+    function sign(uint256 pk, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
+    function addr(uint256 pk) external returns (address);
 }
 
 contract MockUSDC {
@@ -52,7 +54,10 @@ contract ExchangeTest {
     PriceFeed feed;
     OutcomeExchange ex;
     Parlay parlay;
-    address keeper = address(0xBEEF);
+    uint256 constant PK1 = 0xA11;
+    uint256 constant PK2 = 0xB22;
+    uint256 pkLo;
+    uint256 pkHi;
     address lp = address(0x1111);
     address alice = address(0xA11CE);
     address bob = address(0xB0B);
@@ -68,7 +73,12 @@ contract ExchangeTest {
     function setUp() public {
         vm.warp(T);
         usdc = new MockUSDC();
-        feed = new PriceFeed(keeper);
+        address a1 = vm.addr(PK1);
+        address a2 = vm.addr(PK2);
+        (pkLo, pkHi) = a1 < a2 ? (PK1, PK2) : (PK2, PK1);
+        address[] memory sg = new address[](2);
+        (sg[0], sg[1]) = a1 < a2 ? (a1, a2) : (a2, a1);
+        feed = new PriceFeed(sg, 2);
         ex = new OutcomeExchange(IERC20(address(usdc)), feed);
         parlay = new Parlay(ex);
         address[4] memory who = [lp, alice, bob, address(this)];
@@ -92,8 +102,33 @@ contract ExchangeTest {
         uint128[] memory p = new uint128[](1);
         ids[0] = id;
         p[0] = px;
-        vm.prank(keeper);
-        feed.post(ids, p, uint64(T));
+        feed.post(ids, p, uint64(T), _sigPrices(ids, p, uint64(T)));
+    }
+
+    function _sig(bytes32 structHash, uint256 pk) internal returns (bytes memory) {
+        (uint8 v, bytes32 r, bytes32 s) =
+            vm.sign(pk, keccak256(abi.encodePacked("\x19\x01", feed.DOMAIN_SEPARATOR(), structHash)));
+        return abi.encodePacked(r, s, v);
+    }
+
+    function _pricesHash(uint32[] memory ids, uint128[] memory p, uint64 at) internal view returns (bytes32) {
+        return keccak256(
+            abi.encode(feed.PRICES_TYPEHASH(), keccak256(abi.encodePacked(ids)), keccak256(abi.encodePacked(p)), at)
+        );
+    }
+
+    function _sigPrices(uint32[] memory ids, uint128[] memory p, uint64 at) internal returns (bytes memory) {
+        bytes32 h = _pricesHash(ids, p, at);
+        return abi.encodePacked(_sig(h, pkLo), _sig(h, pkHi));
+    }
+
+    function _sigResult(uint32 id, uint128 f, uint8 round) internal returns (bytes memory) {
+        bytes32 h = keccak256(abi.encode(feed.RESULT_TYPEHASH(), id, f, round));
+        return abi.encodePacked(_sig(h, pkLo), _sig(h, pkHi));
+    }
+
+    function _result(uint32 id, uint128 f) internal {
+        feed.postResult(id, f, _sigResult(id, f, 0));
     }
 
     function _solvent() internal view {
@@ -105,8 +140,7 @@ contract ExchangeTest {
     }
 
     function _settle(uint32 id, uint128 f) internal {
-        vm.prank(keeper);
-        feed.postResult(id, f);
+        _result(id, f);
         _warp(1 days + 1);
         feed.finalize(id);
         ex.settle(id);
@@ -137,7 +171,7 @@ contract ExchangeTest {
     }
 
     function test_stalePausesTradingNotSplit() public {
-        _warp(901);
+        _warp(121);
         vm.prank(alice);
         vm.expectRevert(OutcomeExchange.Stale.selector);
         ex.buy(ID, true, 10e6, type(uint256).max);
@@ -192,14 +226,21 @@ contract ExchangeTest {
     }
 
     function test_challengeThenReplacement() public {
-        vm.prank(keeper);
-        feed.postResult(ID, 1e18);
+        _result(ID, 1e18);
         vm.prank(bob);
         feed.challenge(ID);
         vm.expectRevert(PriceFeed.WrongState.selector);
         feed.finalize(ID);
-        vm.prank(keeper);
-        feed.postResult(ID, 0);
+        // the first-round signature cannot be replayed as the replacement
+        bytes memory round0 = _sigResult(ID, 1e18, 0);
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        feed.postResult(ID, 1e18, round0);
+        // and the replacement has to come from the owner
+        bytes memory round1 = _sigResult(ID, 0, 1);
+        vm.prank(bob);
+        vm.expectRevert(PriceFeed.NotOwner.selector);
+        feed.postResult(ID, 0, round1);
+        feed.postResult(ID, 0, round1);
         vm.prank(bob);
         vm.expectRevert(PriceFeed.WrongState.selector);
         feed.challenge(ID); // a replacement cannot be challenged
@@ -209,23 +250,87 @@ contract ExchangeTest {
         require(fin && f == 0, "final No");
     }
 
-    function test_keeperRotationIsTimelocked() public {
-        feed.proposeKeeper(alice);
+    function test_signerRotationIsTimelocked() public {
+        address[] memory sg = new address[](1);
+        sg[0] = alice;
+        feed.proposeSigners(sg, 1);
         vm.expectRevert(PriceFeed.BadTime.selector);
-        feed.acceptKeeper();
+        feed.acceptSigners();
         _warp(2 days);
-        feed.acceptKeeper();
-        require(feed.keeper() == alice, "keeper");
-    }
-
-    function test_onlyKeeperPosts() public {
+        feed.acceptSigners();
+        require(feed.signers()[0] == alice && feed.threshold() == 1, "signers");
+        // the old signers no longer count
         uint32[] memory ids = new uint32[](1);
         uint128[] memory p = new uint128[](1);
         ids[0] = ID;
         p[0] = 0.5e18;
+        bytes memory sg2 = _sigPrices(ids, p, uint64(T));
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        feed.post(ids, p, uint64(T), sg2);
+    }
+
+    function test_onlySignedPricesCount() public {
+        uint32[] memory ids = new uint32[](1);
+        uint128[] memory p = new uint128[](1);
+        ids[0] = ID;
+        p[0] = 0.5e18;
+        bytes32 h = _pricesHash(ids, p, uint64(T));
+        // one signer out of two is not enough
+        bytes memory one = _sig(h, pkLo);
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        feed.post(ids, p, uint64(T), one);
+        // the same signer twice is not two signers
+        bytes memory twice = abi.encodePacked(_sig(h, pkLo), _sig(h, pkLo));
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        feed.post(ids, p, uint64(T), twice);
+        // a stranger's signature does not count
+        bytes memory stranger = abi.encodePacked(_sig(h, 0xDEAD), _sig(h, pkHi));
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        feed.post(ids, p, uint64(T), stranger);
+        // a signed price cannot be edited
+        bytes memory good = abi.encodePacked(_sig(h, pkLo), _sig(h, pkHi));
+        p[0] = 0.9e18;
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        feed.post(ids, p, uint64(T), good);
+        // nor used once it is too old, nor dated in the future
+        p[0] = 0.5e18;
+        _warp(121);
+        vm.expectRevert(PriceFeed.BadTime.selector);
+        feed.post(ids, p, uint64(T - 121), good);
+        bytes memory future = _sigPrices(ids, p, uint64(T + 60));
+        vm.expectRevert(PriceFeed.BadTime.selector);
+        feed.post(ids, p, uint64(T + 60), future);
+    }
+
+    function test_olderPriceNeverReplacesNewer() public {
+        uint32[] memory ids = new uint32[](1);
+        uint128[] memory p = new uint128[](1);
+        ids[0] = ID;
+        p[0] = 0.9e18;
+        bytes memory old = _sigPrices(ids, p, uint64(T));
+        _warp(30);
+        _post(ID, 0.4e18);
+        feed.post(ids, p, uint64(T - 30), old); // accepted, and skipped
+        (uint256 px,,) = feed.priceOf(ID);
+        require(px == 0.4e18, "kept the newer price");
+    }
+
+    function test_tradeCarriesItsOwnPrice() public {
+        _warp(3600); // nobody posted for an hour: the market is stale
         vm.prank(alice);
-        vm.expectRevert(PriceFeed.NotKeeper.selector);
-        feed.post(ids, p, uint64(T));
+        vm.expectRevert(OutcomeExchange.Stale.selector);
+        ex.buy(ID, true, 100e6, 100e6);
+        uint32[] memory ids = new uint32[](1);
+        uint128[] memory p = new uint128[](1);
+        ids[0] = ID;
+        p[0] = 0.3e18;
+        bytes memory sg = _sigPrices(ids, p, uint64(T));
+        vm.prank(alice);
+        ex.withPrices(ids, p, uint64(T), sg, abi.encodeCall(OutcomeExchange.buy, (ID, true, 100e6, 100e6)));
+        require(ex.yesOf(ID, alice) == 100e6, "alice holds the shares, not the contract");
+        (uint256 px,,) = feed.priceOf(ID);
+        require(px == 0.3e18, "price posted");
+        _solvent();
     }
 
     function test_cannotListUnpricedOutcome() public {
@@ -273,8 +378,7 @@ contract ExchangeTest {
         vm.prank(alice);
         uint256 t = parlay.open(legs, 100e6, 0);
         // leg 1 settles Yes while leg 2 is still trading
-        vm.prank(keeper);
-        feed.postResult(ID, 1e18);
+        _result(ID, 1e18);
         _warp(1 days + 1);
         feed.finalize(ID);
         ex.settle(ID);
@@ -311,8 +415,7 @@ contract ExchangeTest {
         legs[1] = Parlay.Leg(ID2, true, 0.1e18); // limit far below the 0.25 market
         vm.prank(alice);
         uint256 t = parlay.open(legs, 100e6, 0);
-        vm.prank(keeper);
-        feed.postResult(ID, 1e18);
+        _result(ID, 1e18);
         _warp(1 days + 1);
         feed.finalize(ID);
         ex.settle(ID);

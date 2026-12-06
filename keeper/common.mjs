@@ -24,9 +24,22 @@ export const chain = defineChain({
   rpcUrls: { default: { http: [RPC] } },
 });
 
+export const SIGNER_URL = process.env.SIGNER_URL || ''; // e.g. https://your-site.vercel.app/api/prices
+
+// signed prices from the signer service, ready for PriceFeed.post / withPrices
+export async function signed(query) {
+  if (!SIGNER_URL) throw new Error('Set SIGNER_URL in keeper/.env (your site address + /api/prices).');
+  const r = await fetch(`${SIGNER_URL}?${query}`);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || `signer ${r.status}`);
+  return j;
+}
+// signatures ordered by signer address, as the contract expects
+export const packSigs = (sigs) => '0x' + [...sigs].sort((a, b) => (a.signer.toLowerCase() < b.signer.toLowerCase() ? -1 : 1)).map((x) => x.sig.slice(2)).join('');
+
 export function clients() {
   const key = process.env.KEEPER_KEY;
-  if (!key) throw new Error('Set KEEPER_KEY in keeper/.env (the keeper wallet private key, 0x...).');
+  if (!key) throw new Error('Set KEEPER_KEY in keeper/.env (the wallet that deploys and lists markets, 0x...).');
   const account = privateKeyToAccount(key.startsWith('0x') ? key : '0x' + key);
   return {
     account,
