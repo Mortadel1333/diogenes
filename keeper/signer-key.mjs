@@ -22,8 +22,23 @@ if (!existsSync(new URL('../site/.vercel/project.json', import.meta.url))) {
 const ls = vercel(['env', 'ls', 'production']);
 if (ls.status !== 0) { console.log('Vercel did not answer. Run publish-vercel.bat once (it logs you in), then run this again.\n' + (ls.stderr || '')); process.exit(1); }
 const exists = /\bSIGNER_KEY\b/.test(ls.stdout + ls.stderr);
+// The listing key: a second secret, needed to get a market sheet signed. It keeps strangers from
+// filling the exchange with markets you did not choose. It protects no funds, so a copy stays in keeper/.env.
+function listKey() {
+  let env = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
+  if (/\bLIST_KEY\b/.test(ls.stdout + ls.stderr) && /^LIST_KEY=.+$/m.test(env)) return;
+  if (/\bLIST_KEY\b/.test(ls.stdout + ls.stderr)) vercel(['env', 'rm', 'LIST_KEY', 'production', '--yes']);
+  const k = generatePrivateKey().slice(2, 42);
+  let r = vercel(['env', 'add', 'LIST_KEY', 'production', '--sensitive'], k + '\n');
+  if (r.status !== 0) r = vercel(['env', 'add', 'LIST_KEY', 'production'], k + '\n');
+  if (r.status !== 0) { console.log('Vercel refused the listing key:\n' + (r.stderr || r.stdout)); process.exit(1); }
+  env = /^LIST_KEY=.*$/m.test(env) ? env.replace(/^LIST_KEY=.*$/m, `LIST_KEY=${k}`) : env.replace(/\n?$/, `\nLIST_KEY=${k}\n`);
+  writeFileSync(envFile, env);
+  console.log('Listing key created (Vercel + keeper/.env).');
+}
 if (exists && !replace) {
-  console.log('A signing key already exists on Vercel (SIGNER_KEY). Nothing changed.');
+  listKey();
+  console.log('A signing key already exists on Vercel (SIGNER_KEY). It was not changed.');
   console.log('Its address is in signer-address.txt. To make a new one: node signer-key.mjs --replace');
   process.exit(0);
 }
@@ -42,6 +57,7 @@ const set = (k, v) => { env = new RegExp(`^${k}=.*$`, 'm').test(env) ? env.repla
 set('SIGNERS', address); set('THRESHOLD', '1'); set('SIGNER_URL', `${SITE_URL}/api/prices`);
 writeFileSync(envFile, env);
 
+listKey();
 console.log('\nThe signing key is stored on Vercel as a secret. It is not on this computer.');
 console.log('Price signer address:  ' + address);
 console.log('\nNext: publish-vercel.bat (so the site starts using the key), then 2-deploy.bat.\n');

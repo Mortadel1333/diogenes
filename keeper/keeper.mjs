@@ -2,39 +2,14 @@
 // signed by the price signer. This tool lists markets and helps settle them.
 //   node keeper.mjs list [text]        HIP-4 outcomes you can mirror (filter by text)
 //   node keeper.mjs add <id> [...ids]  open a market (one transaction each)
+//   node keeper.mjs auto [n] [text]    open up to n outcomes (default 30) that have a usable book, soonest first
 //   node keeper.mjs settle             carry over results, finalize and settle what is due
 import { encodeFunctionData } from 'viem';
 import { clients, deployment, load, hl, signed, packSigs } from './common.mjs';
 
 const feedAbi = load('PriceFeed').abi, exAbi = load('OutcomeExchange').abi;
 
-const kv = (d) => Object.fromEntries((d || '').split('|').map((p) => { const i = p.indexOf(':'); return [p.slice(0, i), p.slice(i + 1)]; }));
-const ts = (s) => { // 20261113-0600, UTC
-  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})$/.exec(s || '');
-  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) / 1000 : 0;
-};
-const clean = (s) => (s || '').replace(/^template:/, '');
-
-// Turn HIP-4 metadata into a question and a close time.
-export function describe(o, meta) {
-  const d = kv(o.description);
-  if (d.class === 'priceBinary') {
-    const t = ts(d.expiry);
-    return { q: `${d.underlying} above $${Number(d.targetPrice).toLocaleString('en-US')} at ${new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`, close: t };
-  }
-  if (d.threshold && d.time) {
-    const t = ts(d.time);
-    return { q: `${clean(d.priceDescription || d.perp)} above ${d.threshold} at ${new Date(t * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC`, close: t };
-  }
-  const qn = (meta.questions || []).find((q) => (q.namedOutcomes || []).includes(o.outcome) || q.fallbackOutcome === o.outcome);
-  if (qn) {
-    const qd = kv(qn.description);
-    const what = qd.participantA && qd.participantB ? `${qd.participantA} vs ${qd.participantB}` : [qd.competition, qd.season].filter(Boolean).join(' ') || clean(qn.name);
-    const pick = qn.fallbackOutcome === o.outcome ? 'Other' : clean(o.name);
-    return { q: `${what}: ${pick}`, close: ts(qd.scheduledStart) || ts(qd.resolutionDeadline) || ts(d.resolutionDeadline) };
-  }
-  return { q: clean(o.name) + (o.description ? ` (${o.description})` : ''), close: ts(d.expiry) || ts(d.time) || ts(d.resolutionDeadline) };
-}
+import { describe } from '../signer/describe.mjs';
 
 async function send(c, address, abi, functionName, args) {
   const hash = await c.wallet.writeContract({ address, abi, functionName, args });
@@ -74,7 +49,7 @@ if (cmd === 'list') {
   const f = (args[0] || '').toLowerCase();
   for (const o of meta.outcomes) {
     const d = describe(o, meta);
-    if (f && !d.q.toLowerCase().includes(f)) continue;
+    if (!d || (f && !d.q.toLowerCase().includes(f))) continue;
     console.log(String(o.outcome).padStart(7), d.close ? new Date(d.close * 1000).toISOString().slice(0, 16) : '      no date     ', d.q);
   }
 } else if (cmd === 'add') {
@@ -83,17 +58,53 @@ if (cmd === 'list') {
   for (const a of args.filter((x) => /^\d+$/.test(x))) {
     const id = Number(a), o = meta.outcomes.find((x) => x.outcome === id);
     if (!o) { console.log(`${id}: not a live HIP-4 outcome`); continue; }
-    const d = describe(o, meta);
-    if (!d.close) { console.log(`${id}: no close time in the metadata, skipped`); continue; }
+    // the signer reads the question and the close time on Hyperliquid, and signs them
+    let m;
+    try { m = await signed(`market=${id}${process.env.LIST_KEY ? `&key=${encodeURIComponent(process.env.LIST_KEY)}` : ''}`); } catch (e) { console.log(`${id}: ${e.message}`); continue; }
     const p = await signed(`ids=${id}`);
-    if (!p.ids.includes(id)) { console.log(`${id}: no usable HIP-4 book right now (empty or too wide), not listed`); continue; }
-    const call = encodeFunctionData({ abi: exAbi, functionName: 'createMarket', args: [id, BigInt(d.close), d.q] });
+    if (!p.ids.includes(id)) { console.log(`${id}: no usable HIP-4 book right now (empty, too wide or too thin), not listed`); continue; }
+    const call = encodeFunctionData({ abi: exAbi, functionName: 'createMarket', args: [id, BigInt(m.closeTime), m.question, packSigs(m.sigs)] });
     await send(c, dep.exchange, exAbi, 'withPrices', [p.ids, p.px.map(BigInt), BigInt(p.observedAt), packSigs(p.sigs), call]);
-    console.log(`${id}: market open: ${d.q}`);
+    console.log(`${id}: market open: ${m.question}`);
   }
+} else if (cmd === 'auto') {
+  // opens every HIP-4 outcome that has a usable book right now, soonest first, up to a limit
+  const c = clients(), dep = deployment();
+  const want = Number(args.find((x) => /^\d+$/.test(x)) || 30), f = (args.find((x) => !/^\d+$/.test(x)) || '').toLowerCase();
+  const meta = await hl({ type: 'outcomeMeta' });
+  const have = new Set((await c.pub.readContract({ address: dep.exchange, abi: exAbi, functionName: 'markets' })).map((m) => Number(m.id)));
+  // every trading market costs the signer one Hyperliquid call per price refresh: keep the total modest
+  const TOTAL = 36, limit = Math.max(0, Math.min(want, TOTAL - have.size));
+  if (!limit) { console.log(`Already ${have.size} markets listed. The tool stops at ${TOTAL} for now.`); process.exit(0); }
+  const now = Math.floor(Date.now() / 1000);
+  const cand = meta.outcomes.map((o) => ({ id: o.outcome, d: describe(o, meta) }))
+    .filter((x) => x.d && !have.has(x.id) && x.d.close > now + 2 * 3600 && (!f || x.d.q.toLowerCase().includes(f)))
+    .sort((a, b) => a.d.close - b.d.close);
+  console.log(`${cand.length} outcomes not listed yet. Checking their books...`);
+  const key = process.env.LIST_KEY ? `&key=${encodeURIComponent(process.env.LIST_KEY)}` : '';
+  let opened = 0, thin = 0;
+  for (let i = 0; i < cand.length && opened < limit; i += 15) {
+    const chunk = cand.slice(i, i + 15);
+    let p; try { p = await signed(`ids=${chunk.map((x) => x.id).join(',')}`); } catch { p = { ids: [] }; }
+    for (const x of chunk) {
+      if (opened >= limit) break;
+      if (!p.ids.includes(x.id)) { thin++; continue; }
+      try {
+        const m = await signed(`market=${x.id}${key}`), one = await signed(`ids=${x.id}`);
+        if (!one.ids.includes(x.id)) { thin++; continue; }
+        const call = encodeFunctionData({ abi: exAbi, functionName: 'createMarket', args: [x.id, BigInt(m.closeTime), m.question, packSigs(m.sigs)] });
+        await send(c, dep.exchange, exAbi, 'withPrices', [one.ids, one.px.map(BigInt), BigInt(one.observedAt), packSigs(one.sigs), call]);
+        opened++; console.log(`${String(x.id).padStart(7)} open: ${m.question}`);
+      } catch (e) {
+        if (/TooMany/.test(e.message)) { console.log('The exchange is full (64 markets trading at once). Settle finished markets to free places.'); i = cand.length; break; }
+        console.log(`${String(x.id).padStart(7)} skipped: ${(e.shortMessage || e.message).split('\n')[0]}`);
+      }
+    }
+  }
+  console.log(`\nOpened ${opened}. Skipped ${thin} whose HIP-4 book is empty, too wide or too thin right now.`);
 } else if (cmd === 'settle') {
   const c = clients(), dep = deployment();
   await settlePass(c, dep);
 } else if (cmd) {
-  console.log('Commands: list [text] | add <id> [...ids] | settle');
+  console.log('Commands: list [text] | add <id> [...ids] | auto [n] [text] | settle');
 }

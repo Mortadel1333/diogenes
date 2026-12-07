@@ -9,7 +9,7 @@ interface IERC20 {
     function balanceOf(address) external view returns (uint256);
 }
 
-/// @notice Yes/No markets on HIP-4 outcomes, priced around the keeper's HIP-4 mid and
+/// @notice Yes/No markets on HIP-4 outcomes, priced around the signed HIP-4 mid and
 /// fully collateralized at all times.
 ///
 /// How a trade works: buying n Yes at price p mints n pairs (n Yes + n No, backed by n USDC).
@@ -40,6 +40,14 @@ contract OutcomeExchange {
     address public immutable treasury;
     /// @notice Team fees set aside and not yet collected. Never counted as vault cash.
     uint256 public teamFees;
+
+    // lifetime counters, for anyone who wants to check the numbers
+    uint256 public traders; // distinct addresses that bought or sold
+    uint256 public trades;
+    uint256 public totalVolume; // USDC
+    uint256 public vaultFeesTotal; // USDC of fees kept by the vault
+    uint256 public teamFeesTotal; // USDC of fees set aside for the team
+    mapping(address => bool) internal seen;
 
     struct Market {
         bool exists;
@@ -100,11 +108,12 @@ contract OutcomeExchange {
 
     // ---------------------------------------------------------------- markets
 
-    /// @notice Anyone can open a market, but only for an outcome the keeper is pricing right now,
+    /// @notice Anyone can open a market, with the close time and the question the signers signed,
     /// so only real HIP-4 outcomes can be listed. The id is HIP-4's own outcome id.
-    function createMarket(uint32 id, uint64 closeTime, string calldata question) external {
+    function createMarket(uint32 id, uint64 closeTime, string calldata question, bytes calldata sigs) external {
         Market storage m = mk[id];
         if (m.exists) revert Exists();
+        feed.checkMarket(id, closeTime, question, sigs);
         if (closeTime <= block.timestamp) revert Closed();
         (,, bool fresh) = feed.priceOf(id);
         if (!fresh) revert Stale();
@@ -206,6 +215,7 @@ contract OutcomeExchange {
         teamFees += team;
         m.pairs += n;
         m.volume += cost;
+        _count(cost, fee, team);
         if (yes) {
             yesOf[id][msg.sender] += n;
             m.vNo += n;
@@ -236,9 +246,21 @@ contract OutcomeExchange {
         cash -= out + team;
         teamFees += team;
         m.volume += out + fee;
+        _count(out + fee, fee, team);
         _mergeVault(m);
         _push(msg.sender, out);
         emit Trade(id, msg.sender, false, yes, n, out, fee);
+    }
+
+    function _count(uint256 volume, uint256 fee, uint256 team) internal {
+        if (!seen[msg.sender]) {
+            seen[msg.sender] = true;
+            ++traders;
+        }
+        ++trades;
+        totalVolume += volume;
+        vaultFeesTotal += fee - team;
+        teamFeesTotal += team;
     }
 
     /// @notice Anyone can send the team's collected fees to the treasury.

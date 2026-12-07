@@ -1,0 +1,14 @@
+{
+  "chainId": 99901,
+  "usdc": "0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65",
+  "feed": "0x934b135905c912f2f6276abc0e903bd2cd3a7980",
+  "exchange": "0x5bd3e98978a15f9d6d4ed8ee3665265db4c3493d",
+  "parlay": "0x9fc4bc14125824a2c737a9e3d5cc015322f5b4b9",
+  "owner": "0x23864791d92091eaB1E2e5e689A77db6AdF46dE9",
+  "treasury": "0x23864791d92091eaB1E2e5e689A77db6AdF46dE9",
+  "signers": [
+    "0xffC18782dEB3920fE911fD41f36EC4e8D0AAa159"
+  ],
+  "threshold": 1,
+  "block": 19181277
+}

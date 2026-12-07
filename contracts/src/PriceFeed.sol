@@ -12,9 +12,15 @@ pragma solidity ^0.8.24;
 ///  - THRESHOLD distinct signers must agree, so one leaked key is not enough when THRESHOLD > 1;
 ///  - a result opens a challenge window; a challenge cancels it once, and the replacement
 ///    needs both the signers and the owner;
-///  - the signer set can only be replaced through a 2-day timelock, announced onchain.
+///  - the signer set can only be replaced through a 2-day timelock, announced onchain;
+///  - if a key leaks, the owner can freeze all prices at once, which stops trading and nothing else.
 contract PriceFeed {
-    uint256 public constant MAX_AGE = 120; // 2 minutes
+    /// A trader may use any signed price younger than this. Kept short on purpose: the longer it
+    /// is, the longer someone can trade against the vault on a price the market has already left.
+    uint256 public constant MAX_AGE = 45; // seconds
+    /// After a challenge, only the owner can post the replacement for this long. Past it, anyone
+    /// can, so a lost owner key can never leave a market unsettled.
+    uint256 public constant OWNER_WINDOW = 3 days;
     uint256 public constant MAX_SKEW = 5; // a signer's clock may run this far ahead of the chain
     uint256 public constant CHALLENGE_WINDOW = 1 days;
     uint256 public constant SIGNER_TIMELOCK = 2 days;
@@ -23,6 +29,7 @@ contract PriceFeed {
 
     bytes32 public constant PRICES_TYPEHASH = keccak256("Prices(uint32[] ids,uint128[] px,uint64 observedAt)");
     bytes32 public constant RESULT_TYPEHASH = keccak256("Result(uint32 id,uint128 fraction,uint8 round)");
+    bytes32 public constant MARKET_TYPEHASH = keccak256("Market(uint32 id,uint64 closeTime,bytes32 questionHash)");
     bytes32 public immutable DOMAIN_SEPARATOR;
     uint256 internal constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0;
 
@@ -49,6 +56,10 @@ contract PriceFeed {
     address[] internal pendingSigners;
     uint256 public pendingThreshold;
     uint64 public pendingSignersAt;
+    /// @notice Set by the owner in an emergency (a leaked signing key). While true no price is
+    /// accepted and no price is fresh, so trading stops everywhere. Splitting, merging, settling
+    /// and redeeming keep working. Only a new signer set, after the timelock, lifts it.
+    bool public frozen;
 
     mapping(uint32 => Ref) internal refs;
     mapping(uint32 => Result) public results;
@@ -67,6 +78,9 @@ contract PriceFeed {
     error BadPrice();
     error BadSignature();
     error WrongState();
+    error Frozen();
+
+    event PricesFrozen();
 
     constructor(address[] memory signers_, uint256 threshold_) {
         owner = msg.sender;
@@ -111,6 +125,7 @@ contract PriceFeed {
     /// stored one is skipped, so two traders submitting at once do not make each other fail.
     /// @param px Yes prices in 1e18, each between 0.005 and 0.995.
     function post(uint32[] calldata ids, uint128[] calldata px, uint64 observedAt, bytes calldata sigs) external {
+        if (frozen) revert Frozen();
         if (ids.length != px.length || ids.length == 0) revert BadInput();
         if (observedAt > block.timestamp + MAX_SKEW || observedAt + MAX_AGE < block.timestamp) revert BadTime();
         _check(
@@ -135,13 +150,22 @@ contract PriceFeed {
         Ref memory r = refs[id];
         px = r.px;
         observedAt = r.observedAt;
-        fresh = r.observedAt != 0 && r.observedAt + MAX_AGE >= block.timestamp;
+        fresh = !frozen && r.observedAt != 0 && r.observedAt + MAX_AGE >= block.timestamp;
+    }
+
+    // ---------------- markets ----------------
+
+    /// @notice Reverts unless the signers signed this market's close time and question, as they
+    /// read them on Hyperliquid. Keeps anyone from listing an outcome under a misleading question.
+    function checkMarket(uint32 id, uint64 closeTime, string calldata question, bytes calldata sigs) external view {
+        _check(keccak256(abi.encode(MARKET_TYPEHASH, id, closeTime, keccak256(bytes(question)))), sigs);
     }
 
     // ---------------- results ----------------
 
     /// @notice Anyone can submit the result the signers signed (round 0). After a challenge, the
-    /// replacement (round 1) also has to be sent by the owner, and cannot be challenged.
+    /// replacement (round 1) has to be sent by the owner (or by anyone once OWNER_WINDOW has
+    /// passed), and cannot be challenged.
     function postResult(uint32 id, uint128 fraction, bytes calldata sigs) external {
         if (fraction > 1e18) revert BadInput();
         Result storage r = results[id];
@@ -149,7 +173,7 @@ contract PriceFeed {
         bool replacement;
         if (r.challenged) {
             if (r.reposted) revert WrongState();
-            if (msg.sender != owner) revert NotOwner();
+            if (msg.sender != owner && block.timestamp <= r.postedAt + OWNER_WINDOW) revert NotOwner();
             r.reposted = true;
             replacement = true;
         }
@@ -168,6 +192,7 @@ contract PriceFeed {
         if (block.timestamp > r.postedAt + CHALLENGE_WINDOW) revert BadTime();
         r.challenged = true;
         r.posted = false;
+        r.postedAt = uint64(block.timestamp); // the owner's window to replace it starts now
         emit ResultChallenged(id, msg.sender);
     }
 
@@ -197,12 +222,23 @@ contract PriceFeed {
         }
         signerList = list;
         threshold = threshold_;
+        frozen = false;
         emit SignersChanged(list, threshold_);
+    }
+
+    /// @notice The owner's only emergency power: stop all prices at once. It cannot move funds,
+    /// change a price, or be undone by the owner; a new signer set lifts it after the timelock.
+    function freeze() external {
+        if (msg.sender != owner) revert NotOwner();
+        frozen = true;
+        emit PricesFrozen();
     }
 
     function proposeSigners(address[] calldata list, uint256 threshold_) external {
         if (msg.sender != owner) revert NotOwner();
         if (list.length == 0 || threshold_ == 0 || threshold_ > list.length) revert BadInput();
+        for (uint256 i = 1; i < list.length; ++i) if (list[i] <= list[i - 1]) revert BadInput(); // ascending
+        if (list[0] == address(0)) revert BadInput();
         pendingSigners = list;
         pendingThreshold = threshold_;
         pendingSignersAt = uint64(block.timestamp + SIGNER_TIMELOCK);

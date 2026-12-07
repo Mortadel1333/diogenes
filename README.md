@@ -6,7 +6,9 @@ Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 - **Nobody pays to keep prices onchain.** There is no keeper loop. A price reaches the chain inside the trade that needs it.
 - **Fully collateralized.** Every Yes and every No is backed by one USDC held in the exchange. A vault takes the other side of trades.
 - **A 2% fee, split in two.** 1% goes to the vault and its depositors, 1% to the team's treasury, an address fixed at deployment. Both numbers are constants.
-- **No admin.** The exchange has no owner. The band, the two minutes and the fee are constants.
+- **No admin on the exchange.** It has no owner. The band, the 45 seconds and the fees are constants.
+- **Markets cannot be faked.** A market opens only with the close time and the question the signers read on Hyperliquid and signed.
+- **An emergency stop that only stops.** If a signing key leaks, the owner of the price feed can freeze all prices at once. That pauses trading; splitting, merging, settling and redeeming keep working, and no funds can be moved.
 - **Challengeable results.** The result Hyperliquid published is signed and anyone can bring it onchain; anyone can challenge it once within 24 hours.
 - **Parlays.** 2 to 5 legs, rolled from one market into the next.
 
@@ -18,10 +20,11 @@ Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 | `signer/` | The price signer: reads Hyperliquid's public API, signs EIP-712 messages. Runs as a serverless function |
 | `keeper/` | Admin tool: deploys, lists HIP-4 outcomes, opens markets, settles |
 | `abi/` | Compiled ABIs and bytecode used by the tools |
+| `verify/` | Standard JSON inputs to verify the deployed contracts on the explorer |
 
 ## What a signature can and cannot do
 
-A signed price is an EIP-712 message bound to one chain and one `PriceFeed` address. The contract accepts it for two minutes, never lets an older price replace a newer one, and requires `threshold` distinct signers (set at deployment, so one leaked key is not enough when it is above 1). The signer holds no funds and sends no transactions. Replacing the signer set takes a two-day onchain notice.
+A signed price is an EIP-712 message bound to one chain and one `PriceFeed` address. The contract accepts it for 45 seconds, never lets an older price replace a newer one, and requires `threshold` distinct signers (set at deployment, so one leaked key is not enough when it is above 1). The signer holds no funds and sends no transactions. It refuses to sign when the HIP-4 book is empty, wider than 5¢, or too thin to trust. Replacing the signer set takes a two-day onchain notice.
 
 ## Test
 
@@ -29,7 +32,7 @@ A signed price is an EIP-712 message bound to one chain and one `PriceFeed` addr
 cd contracts && forge test
 ```
 
-19 tests, including signature checks (wrong signer, duplicated signer, edited price, expired price, replay as a replacement result) and a fuzz test that plays 512 random trading histories and checks that every share stays backed and everyone is paid.
+25 tests, including signature checks (wrong signer, duplicated signer, edited price, expired price, replay as a replacement result) and a fuzz test that plays 512 random trading histories and checks that every share stays backed and everyone is paid.
 
 ## Run
 

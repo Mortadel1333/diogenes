@@ -48,6 +48,7 @@ contract Parlay {
     error WrongState();
     error NotOwner();
     error NotSettled();
+    error NeedsPrice();
 
     constructor(OutcomeExchange ex_) {
         ex = ex_;
@@ -90,6 +91,10 @@ contract Parlay {
         if (k.cur + 1 == k.legs) return _cash(t, k, payout);
 
         Leg memory next = legsOf[t][k.cur + 1];
+        // The next leg is still trading but nobody brought a fresh price: only the ticket's owner
+        // may give up the roll and take the cash. Anyone else has to roll with prices (withPrices).
+        OutcomeExchange.MarketView memory nv = ex.marketView(next.id);
+        if (!nv.settled && block.timestamp < nv.closeTime && !nv.fresh && msg.sender != k.owner) revert NeedsPrice();
         uint256 n;
         try ex.quoteBuyExactIn(next.id, next.yes, payout) returns (uint256 q) {
             n = q;
@@ -132,6 +137,10 @@ contract Parlay {
 
     function ticket(uint256 t) external view returns (Ticket memory, Leg[] memory) {
         return (tickets[t], legsOf[t]);
+    }
+
+    function ticketCount() external view returns (uint256) {
+        return tickets.length;
     }
 
     function ticketsOf(address o) external view returns (uint256[] memory) {

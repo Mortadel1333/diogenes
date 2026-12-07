@@ -7,6 +7,15 @@ import { isAddress } from 'viem';
 import { clients, load, CHAIN_ID, RPC, HL_API } from './common.mjs';
 
 const USDC_ELYSIUM = '0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65';
+
+// Deploying twice would point the site at new, empty contracts and leave the vault behind.
+// On a real chain this refuses to run again unless asked to on purpose.
+const done = new URL(`../deployments/${CHAIN_ID}.json`, import.meta.url);
+if (existsSync(done) && !process.env.MOCK_USDC && !process.argv.includes('--again')) {
+  console.log('The contracts are already deployed (deployments/' + CHAIN_ID + '.json). Nothing was done.');
+  console.log('Deploying again abandons the current vault and markets. If that is really what you want: node deploy.mjs --again');
+  process.exit(0);
+}
 const { account, pub, wallet } = clients();
 
 async function deploy(name, args = []) {

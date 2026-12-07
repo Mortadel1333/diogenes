@@ -92,8 +92,8 @@ contract ExchangeTest {
         }
         _post(ID, 0.2e18);
         _post(ID2, 0.25e18);
-        ex.createMarket(ID, uint64(T + 30 days), "Barcelona wins the 2026/27 Champions League");
-        ex.createMarket(ID2, uint64(T + 30 days), "San Antonio Spurs win the 2026/27 NBA title");
+        _create(ID, uint64(T + 30 days), "Barcelona wins the 2026/27 Champions League");
+        _create(ID2, uint64(T + 30 days), "San Antonio Spurs win the 2026/27 NBA title");
         vm.prank(lp);
         ex.deposit(100_000e6);
     }
@@ -126,6 +126,15 @@ contract ExchangeTest {
     function _sigResult(uint32 id, uint128 f, uint8 round) internal returns (bytes memory) {
         bytes32 h = keccak256(abi.encode(feed.RESULT_TYPEHASH(), id, f, round));
         return abi.encodePacked(_sig(h, pkLo), _sig(h, pkHi));
+    }
+
+    function _sigMarket(uint32 id, uint64 close, string memory q) internal returns (bytes memory) {
+        bytes32 h = keccak256(abi.encode(feed.MARKET_TYPEHASH(), id, close, keccak256(bytes(q))));
+        return abi.encodePacked(_sig(h, pkLo), _sig(h, pkHi));
+    }
+
+    function _create(uint32 id, uint64 close, string memory q) internal {
+        ex.createMarket(id, close, q, _sigMarket(id, close, q));
     }
 
     function _result(uint32 id, uint128 f) internal {
@@ -172,7 +181,7 @@ contract ExchangeTest {
     }
 
     function test_stalePausesTradingNotSplit() public {
-        _warp(121);
+        _warp(46);
         vm.prank(alice);
         vm.expectRevert(OutcomeExchange.Stale.selector);
         ex.buy(ID, true, 10e6, type(uint256).max);
@@ -314,9 +323,9 @@ contract ExchangeTest {
         feed.post(ids, p, uint64(T), good);
         // nor used once it is too old, nor dated in the future
         p[0] = 0.5e18;
-        _warp(121);
+        _warp(46);
         vm.expectRevert(PriceFeed.BadTime.selector);
-        feed.post(ids, p, uint64(T - 121), good);
+        feed.post(ids, p, uint64(T - 46), good);
         bytes memory future = _sigPrices(ids, p, uint64(T + 60));
         vm.expectRevert(PriceFeed.BadTime.selector);
         feed.post(ids, p, uint64(T + 60), future);
@@ -354,8 +363,73 @@ contract ExchangeTest {
     }
 
     function test_cannotListUnpricedOutcome() public {
+        bytes memory sg = _sigMarket(999, uint64(block.timestamp + 1 days), "fake");
         vm.expectRevert(OutcomeExchange.Stale.selector);
-        ex.createMarket(999, uint64(block.timestamp + 1 days), "fake");
+        ex.createMarket(999, uint64(block.timestamp + 1 days), "fake", sg);
+    }
+
+    function test_marketNeedsSignedQuestionAndCloseTime() public {
+        uint32 id = 4242;
+        _post(id, 0.5e18);
+        uint64 close = uint64(T + 7 days);
+        bytes memory sg = _sigMarket(id, close, "BTC above $100,000 on 31 Dec");
+        // a different question, or a different close time, is refused
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        ex.createMarket(id, close, "BTC below $100,000 on 31 Dec", sg);
+        vm.expectRevert(PriceFeed.BadSignature.selector);
+        ex.createMarket(id, close + 30 days, "BTC above $100,000 on 31 Dec", sg);
+        // anyone can open it with what the signers signed
+        vm.prank(bob);
+        ex.createMarket(id, close, "BTC above $100,000 on 31 Dec", sg);
+        require(ex.marketView(id).closeTime == close, "listed");
+    }
+
+    function test_ownerCanFreezePricesAndNothingElse() public {
+        vm.prank(alice);
+        ex.buy(ID, true, 100e6, 100e6);
+        vm.prank(bob);
+        vm.expectRevert(PriceFeed.NotOwner.selector);
+        feed.freeze();
+        feed.freeze();
+        // no trade, and no new price, even a correctly signed one
+        vm.prank(alice);
+        vm.expectRevert(OutcomeExchange.Stale.selector);
+        ex.buy(ID, true, 100e6, 100e6);
+        uint32[] memory ids = new uint32[](1);
+        uint128[] memory p = new uint128[](1);
+        ids[0] = ID;
+        p[0] = 0.5e18;
+        bytes memory sg = _sigPrices(ids, p, uint64(T));
+        vm.expectRevert(PriceFeed.Frozen.selector);
+        feed.post(ids, p, uint64(T), sg);
+        // holders are not stuck: the market still settles and pays
+        _warp(31 days);
+        _settle(ID, 1e18);
+        uint256 before = usdc.balanceOf(alice);
+        vm.prank(alice);
+        ex.redeem(ID);
+        require(usdc.balanceOf(alice) - before == 100e6, "redeemed while frozen");
+        // a new signer set, after the timelock, lifts the freeze
+        address[] memory sg2 = new address[](1);
+        sg2[0] = alice;
+        feed.proposeSigners(sg2, 1);
+        _warp(2 days);
+        feed.acceptSigners();
+        require(!feed.frozen(), "unfrozen");
+        _solvent();
+    }
+
+    function test_countersFollowTrades() public {
+        (uint256 cost, uint256 fee) = ex.quoteBuy(ID, true, 100e6);
+        vm.prank(alice);
+        ex.buy(ID, true, 100e6, cost + fee);
+        vm.prank(alice);
+        ex.sell(ID, true, 40e6, 0);
+        vm.prank(bob);
+        ex.buy(ID2, false, 10e6, 10e6);
+        require(ex.traders() == 2 && ex.trades() == 3, "traders and trades");
+        require(ex.teamFeesTotal() == ex.teamFees(), "nothing collected yet");
+        require(ex.vaultFeesTotal() > 0 && ex.totalVolume() > cost, "volume and fees");
     }
 
     function test_vaultEarnsFees() public {
@@ -414,6 +488,60 @@ contract ExchangeTest {
         parlay.claim(t);
         require(usdc.balanceOf(alice) - a0 > 1500e6, "about 100 / 0.2 / 0.25");
         _solvent();
+    }
+
+    function test_strangerCannotCashAParlayByRollingWithoutAPrice() public {
+        Parlay.Leg[] memory legs = new Parlay.Leg[](2);
+        legs[0] = Parlay.Leg(ID, true, 0.3e18);
+        legs[1] = Parlay.Leg(ID2, true, 0.4e18);
+        vm.prank(alice);
+        uint256 t = parlay.open(legs, 100e6, 0);
+        _result(ID, 1e18);
+        _warp(1 days + 1);
+        feed.finalize(ID);
+        ex.settle(ID);
+        // leg 2 is still trading but its stored price is a day old
+        vm.prank(bob);
+        vm.expectRevert(Parlay.NeedsPrice.selector);
+        parlay.roll(t);
+        // with a fresh price, anyone can roll it
+        _post(ID2, 0.25e18);
+        vm.prank(bob);
+        parlay.roll(t);
+        (Parlay.Ticket memory k,) = parlay.ticket(t);
+        require(k.cur == 1 && k.status == 0, "rolled, not cashed");
+    }
+
+    function test_ownerCanAlwaysTakeTheCash() public {
+        Parlay.Leg[] memory legs = new Parlay.Leg[](2);
+        legs[0] = Parlay.Leg(ID, true, 0.3e18);
+        legs[1] = Parlay.Leg(ID2, true, 0.4e18);
+        vm.prank(alice);
+        uint256 t = parlay.open(legs, 100e6, 0);
+        _result(ID, 1e18);
+        _warp(1 days + 1);
+        feed.finalize(ID);
+        ex.settle(ID);
+        vm.prank(alice);
+        parlay.roll(t); // no fresh price: the owner chooses to stop here
+        (Parlay.Ticket memory k,) = parlay.ticket(t);
+        require(k.status == 1 && k.cash > 400e6, "cash for the owner");
+    }
+
+    function test_lostOwnerKeyCannotBlockSettlement() public {
+        _result(ID, 1e18);
+        vm.prank(bob);
+        feed.challenge(ID);
+        bytes memory round1 = _sigResult(ID, 1e18, 1);
+        vm.prank(bob);
+        vm.expectRevert(PriceFeed.NotOwner.selector);
+        feed.postResult(ID, 1e18, round1);
+        _warp(3 days + 1);
+        vm.prank(bob);
+        feed.postResult(ID, 1e18, round1); // the owner never showed up: anyone can finish
+        _warp(1 days + 1);
+        feed.finalize(ID);
+        ex.settle(ID);
     }
 
     function test_parlayLoses() public {
