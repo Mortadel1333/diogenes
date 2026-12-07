@@ -12,6 +12,17 @@ Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 - **Challengeable results.** The result Hyperliquid published is signed and anyone can bring it onchain; anyone can challenge it once within 24 hours.
 - **Parlays.** 2 to 5 legs, rolled from one market into the next.
 
+## Deployed on Elysium (chain 99901)
+
+| Contract | Address |
+|---|---|
+| OutcomeExchange | `0x5bd3e98978a15f9d6d4ed8ee3665265db4c3493d` |
+| PriceFeed | `0x934b135905c912f2f6276abc0e903bd2cd3a7980` |
+| Parlay | `0x9fc4bc14125824a2c737a9e3d5cc015322f5b4b9` |
+| USDC (collateral) | `0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65` |
+
+Price signer: `0xffC18782dEB3920fE911fD41f36EC4e8D0AAa159`, threshold 1. Explorer: https://elysium.kinetiq.xyz
+
 ## Layout
 
 | Folder | What |
