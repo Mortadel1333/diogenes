@@ -10,4 +10,6 @@ LISEZMOI.md
 vercel-url.txt
 keeper-address.txt
 signer-address.txt
+raw.txt
+commit-message.txt
 .vercel/

@@ -2,7 +2,7 @@
 
 Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 
-- **Priced by HIP-4.** A signer reads each outcome's order-book mid on Hyperliquid and signs it. Every trade carries that signed price onchain, where the contract checks it. No trade can end more than 0.03 away from it, and a signed price expires after two minutes.
+- **Priced by HIP-4.** A signer reads each outcome's order-book mid on Hyperliquid and signs it. Every trade carries that signed price onchain, where the contract checks it. No trade can end more than 0.03 away from it, and a signed price expires after 45 seconds.
 - **Nobody pays to keep prices onchain.** There is no keeper loop. A price reaches the chain inside the trade that needs it.
 - **Fully collateralized.** Every Yes and every No is backed by one USDC held in the exchange. A vault takes the other side of trades.
 - **A 2% fee, split in two.** 1% goes to the vault and its depositors, 1% to the team's treasury, an address fixed at deployment. Both numbers are constants.
@@ -20,6 +20,10 @@ Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 | PriceFeed | `0x934b135905c912f2f6276abc0e903bd2cd3a7980` |
 | Parlay | `0x9fc4bc14125824a2c737a9e3d5cc015322f5b4b9` |
 | USDC (collateral) | `0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65` |
+
+Token: **$DIOGENES** on Elysium, `0x68b66A7914f684D9B15f783931E92d7c2146388A`. This is the only token of the project. It has no role inside the contracts: the exchange runs in USDC.
+
+App: https://diogenes.fun · X: https://x.com/DiogenesElysium
 
 Price signer: `0xffC18782dEB3920fE911fD41f36EC4e8D0AAa159`, threshold 1. Explorer: https://elysium.kinetiq.xyz
 
@@ -63,3 +67,5 @@ The signer needs `SIGNER_KEY` in its environment, and `FEED` and `CHAIN_ID` (or 
 Elysium cannot read HyperCore directly yet, so the signer is trusted to sign what Hyperliquid shows. It cannot touch funds or change rules, and replacing it takes a two-day onchain notice. When Elysium's HyperCore read is live, the feed can read prices itself and the signer goes away. The contracts are not audited.
 
 Independent project, not affiliated with Hyperliquid, Kinetiq or Elysium. MIT license.
+
+Security reports: see [SECURITY.md](SECURITY.md).
