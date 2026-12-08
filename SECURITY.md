@@ -11,6 +11,13 @@ Send a direct message to [@DiogenesElysium](https://x.com/DiogenesElysium) on X 
 
 You will get an answer, and credit in the fix if you want it.
 
+## Bounty
+
+- The first report, two liveness issues found by @0xRmvd on 8 December 2026, was rewarded with 1 HYPE.
+- From then on: $10 for every valid bug, paid in HYPE or USDC on Elysium.
+- Valid means reproducible, in the contracts or the price signer, and not already known (see "Known issues" in the README).
+- One payment per bug, to the first person who reports it. The team decides whether a report is valid, and says why when it is not.
+
 ## What is in scope
 
 The three contracts deployed on Elysium (chain 99901) and listed in the README:

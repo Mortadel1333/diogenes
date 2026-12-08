@@ -36,6 +36,20 @@ Price signer: `0xffC18782dEB3920fE911fD41f36EC4e8D0AAa159`, threshold 1. Explore
 | `keeper/` | Admin tool: deploys, lists HIP-4 outcomes, opens markets, settles |
 | `abi/` | Compiled ABIs and bytecode used by the tools |
 | `verify/` | Standard JSON inputs to verify the deployed contracts on the explorer |
+| `api/` | The public read-only API and the MCP server |
+
+## API and MCP server
+
+Diogenes has a public, read-only API, and an MCP server so an AI assistant can use it. Neither holds a key or sends a transaction: they read the chain, and at most build unsigned transactions for a wallet to sign.
+
+| Endpoint | What it returns |
+|---|---|
+| `GET https://www.diogenes.fun/api/markets` | Every market with its question, status, closing time and Yes/No price, plus the vault and the totals. Filters: `?status=open`, `?category=sports`, `?id=1480` |
+| `GET https://www.diogenes.fun/api/quote?id=1480&side=yes&shares=5` | What that trade costs right now, fee included, computed by the contract at the signed HIP-4 price. `&action=sell` for a sale |
+| the same with `&tx=1` | The quote plus the unsigned transactions (approve, then trade). They carry a signed price that expires after 45 seconds |
+| `POST https://www.diogenes.fun/api/mcp` | A Model Context Protocol server with five tools: `list_markets`, `get_market`, `get_quote`, `prepare_trade`, `get_vault` |
+
+To use it from an MCP client, add `https://www.diogenes.fun/api/mcp` as a remote server. The source is in `api/`.
 
 ## What a signature can and cannot do
 
