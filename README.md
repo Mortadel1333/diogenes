@@ -47,7 +47,7 @@ A signed price is an EIP-712 message bound to one chain and one `PriceFeed` addr
 cd contracts && forge test
 ```
 
-25 tests, including signature checks (wrong signer, duplicated signer, edited price, expired price, replay as a replacement result) and a fuzz test that plays 512 random trading histories and checks that every share stays backed and everyone is paid.
+29 tests, including signature checks (wrong signer, duplicated signer, edited price, expired price, replay as a replacement result) and a fuzz test that plays 512 random trading histories and checks that every share stays backed and everyone is paid.
 
 ## Run
 
@@ -68,11 +68,13 @@ Elysium cannot read HyperCore directly yet, so the signer is trusted to sign wha
 
 ## Known issues
 
-Two liveness issues were reported privately by @0xRmvd on 8 December 2026. Neither lets anyone take funds. Both are present in the contracts deployed today, which cannot be changed in place: the fixes ship with the next deployment.
+Two liveness issues were reported privately by @0xRmvd on 8 December 2026. Neither lets anyone take funds. Both are present in the contracts deployed today, which cannot be changed in place.
 
-**1. One stale market freezes vault deposits and withdrawals (medium).** `OutcomeExchange._nav()` reverts with `Stale()` when the vault holds a position in an open market that has no fresh signed price. The signer refuses to sign a book that is empty, wider than 5¢ or too thin, so such a market can stay stale until it closes, and vault depositors cannot exit during that time. Trading in other markets, splitting, merging and redeeming are not affected. *Until the fix:* treat a vault deposit as money that can be locked until the longest open market closes. *Fix:* a withdrawal will value a market with no fresh price at zero instead of reverting, so leaving is always possible; deposits stay paused while a price is stale.
+**Status:** both are fixed in the source in this repository, with a test for each (`test_staleMarketNoLongerLocksTheVault`, `test_challengeCostsABond`, `test_wrongChallengeLosesItsBond`, `test_rightChallengeGetsItsBondBack`). The fixed version is not deployed yet: the contracts at the addresses above are still the first version, and this section will be updated when the new ones are live.
 
-**2. A free challenge can delay a settlement by up to three days (low).** `PriceFeed.challenge()` costs only gas. After a challenge, only the owner can post the replacement result for three days; that window exists so a leaked signing key cannot be used to answer its own challenge. If the owner does nothing, holders of that market wait up to three more days. *Until the fix:* the team posts the replacement as soon as a challenge appears, which brings the delay back to the normal 24 hours. *Fix:* a challenge will require a bond, lost when the replacement confirms the original result.
+**1. One stale market freezes vault deposits and withdrawals (medium).** `OutcomeExchange._nav()` reverts with `Stale()` when the vault holds a position in an open market that has no fresh signed price. The signer refuses to sign a book that is empty, wider than 5¢ or too thin, so such a market can stay stale until it closes, and vault depositors cannot exit during that time. Trading in other markets, splitting, merging and redeeming are not affected. *Until the fix:* treat a vault deposit as money that can be locked until the longest open market closes. *Fix:* a withdrawal values a market with no fresh price at zero instead of reverting, so leaving is always possible, at a discount; deposits stay paused while a price is stale.
+
+**2. A free challenge can delay a settlement by up to three days (low).** `PriceFeed.challenge()` costs only gas. After a challenge, only the owner can post the replacement result for three days; that window exists so a leaked signing key cannot be used to answer its own challenge. If the owner does nothing, holders of that market wait up to three more days. *Until the fix:* the team posts the replacement as soon as a challenge appears, which brings the delay back to the normal 24 hours. *Fix:* a challenge requires a bond of 0.25 HYPE, returned when the replacement result differs from the one challenged and lost when it confirms it.
 
 Independent project, not affiliated with Hyperliquid, Kinetiq or Elysium. MIT license.
 

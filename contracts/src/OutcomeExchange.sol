@@ -31,7 +31,7 @@ contract OutcomeExchange {
     uint256 public constant MIN_SIDE_PX = 0.01e18;
     uint256 public constant MAX_SIDE_PX = 0.99e18;
     uint256 public constant RISK_DIVISOR = 10; // depth = vault value / 10
-    uint256 public constant MAX_ACTIVE = 64;
+    uint256 public constant MAX_ACTIVE = 100;
     uint256 public constant MIN_DEPOSIT = 10e6;
 
     IERC20 public immutable usdc;
@@ -389,7 +389,12 @@ contract OutcomeExchange {
                 continue;
             }
             (uint256 px,, bool fresh) = feed.priceOf(id);
-            if (!fresh) revert Stale();
+            if (!fresh) {
+                // No fresh price for this market. A deposit waits: it would be priced blind. A withdrawal goes through
+                // and counts the vault's position here as zero, so one unpriced market can never lock depositors in.
+                if (high) revert Stale();
+                continue;
+            }
             uint256 py = high ? _min(px + BAND, 1e18) : (px > BAND ? px - BAND : 0);
             uint256 pn = high ? _min(1e18 - px + BAND, 1e18) : (1e18 - px > BAND ? 1e18 - px - BAND : 0);
             nav += (m.vYes * py) / 1e18 + (m.vNo * pn) / 1e18;

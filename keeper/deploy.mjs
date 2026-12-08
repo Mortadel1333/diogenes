@@ -2,7 +2,7 @@
 // and site/deployment.json (the app and the price signer both read it).
 //   Elysium:  npm run deploy
 //   Local:    RPC_URL=http://127.0.0.1:8545 CHAIN_ID=31337 MOCK_USDC=1 npm run deploy
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { isAddress } from 'viem';
 import { clients, load, CHAIN_ID, RPC, HL_API } from './common.mjs';
 
@@ -46,7 +46,15 @@ const parlay = await deploy('Parlay', [exchange]);
 const block = Number(await pub.getBlockNumber());
 
 mkdirSync(new URL('../deployments/', import.meta.url), { recursive: true });
-const out = { chainId: CHAIN_ID, usdc, feed, exchange, parlay, owner: account.address, treasury, signers, threshold, block };
+// a new deployment keeps the file of the one it replaces, and lists its price feed so the signer keeps serving its markets
+const before = existsSync(done) && !process.env.MOCK_USDC ? JSON.parse(readFileSync(done)) : null;
+const version = 2; // the version of the contract code in this folder
+if (before) {
+  writeFileSync(new URL(`../deployments/${CHAIN_ID}-v${before.version || 1}.json`, import.meta.url), JSON.stringify(before, null, 2));
+  console.log(`Kept the previous deployment as deployments/${CHAIN_ID}-v${before.version || 1}.json`);
+}
+const previousFeeds = before ? [before.feed, ...(before.previousFeeds || [])] : [];
+const out = { chainId: CHAIN_ID, version, usdc, feed, exchange, parlay, owner: account.address, treasury, signers, threshold, block, previousFeeds };
 writeFileSync(new URL(`../deployments/${CHAIN_ID}.json`, import.meta.url), JSON.stringify(out, null, 2));
 console.log(`Wrote deployments/${CHAIN_ID}.json`);
 

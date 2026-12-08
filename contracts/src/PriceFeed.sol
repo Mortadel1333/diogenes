@@ -23,6 +23,9 @@ contract PriceFeed {
     uint256 public constant OWNER_WINDOW = 3 days;
     uint256 public constant MAX_SKEW = 5; // a signer's clock may run this far ahead of the chain
     uint256 public constant CHALLENGE_WINDOW = 1 days;
+    /// A challenge costs a bond in HYPE. It comes back if the replacement result differs from the one challenged,
+    /// and goes to the owner if the replacement confirms it. Delaying a settlement for nothing is no longer free.
+    uint256 public constant CHALLENGE_BOND = 0.25 ether;
     uint256 public constant SIGNER_TIMELOCK = 2 days;
     uint256 public constant MIN_PX = 0.005e18;
     uint256 public constant MAX_PX = 0.995e18;
@@ -46,7 +49,11 @@ contract PriceFeed {
         bool challenged; // the first posting was challenged
         bool reposted; // a replacement was posted, which cannot be challenged
         bool finalized;
+        address challenger; // who posted the bond
+        uint128 challengedFraction; // the result that was challenged
     }
+
+    mapping(address => uint256) public bondOwed; // bonds waiting to be claimed
 
     address public owner;
     address[] internal signerList;
@@ -178,6 +185,7 @@ contract PriceFeed {
             replacement = true;
         }
         _check(keccak256(abi.encode(RESULT_TYPEHASH, id, fraction, replacement ? uint8(1) : uint8(0))), sigs);
+        if (replacement) bondOwed[fraction == r.challengedFraction ? owner : r.challenger] += CHALLENGE_BOND;
         r.posted = true;
         r.fraction = fraction;
         r.postedAt = uint64(block.timestamp);
@@ -186,14 +194,26 @@ contract PriceFeed {
 
     /// @notice Anyone can challenge a first posting once, inside the window. It cancels the posting;
     /// the owner then submits a signed replacement that cannot be challenged.
-    function challenge(uint32 id) external {
+    function challenge(uint32 id) external payable {
+        if (msg.value != CHALLENGE_BOND) revert BadInput();
         Result storage r = results[id];
         if (!r.posted || r.challenged || r.finalized) revert WrongState();
         if (block.timestamp > r.postedAt + CHALLENGE_WINDOW) revert BadTime();
         r.challenged = true;
+        r.challenger = msg.sender;
+        r.challengedFraction = r.fraction;
         r.posted = false;
         r.postedAt = uint64(block.timestamp); // the owner's window to replace it starts now
         emit ResultChallenged(id, msg.sender);
+    }
+
+    /// @notice Collect a bond that came back to you (or, for the owner, bonds lost by wrong challenges).
+    function claimBond() external {
+        uint256 amount = bondOwed[msg.sender];
+        if (amount == 0) revert BadInput();
+        bondOwed[msg.sender] = 0;
+        (bool ok,) = msg.sender.call{value: amount}("");
+        if (!ok) revert BadInput();
     }
 
     function finalize(uint32 id) external {

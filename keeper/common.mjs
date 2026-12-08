@@ -29,7 +29,7 @@ export const SIGNER_URL = process.env.SIGNER_URL || ''; // e.g. https://your-sit
 // signed prices from the signer service, ready for PriceFeed.post / withPrices
 export async function signed(query) {
   if (!SIGNER_URL) throw new Error('Set SIGNER_URL in keeper/.env (your site address + /api/prices).');
-  const r = await fetch(`${SIGNER_URL}?${query}`);
+  const r = await fetch(`${SIGNER_URL}?${query}${OLD ? `&feed=${deployment().feed}` : ''}`);
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || `signer ${r.status}`);
   return j;
@@ -48,8 +48,10 @@ export function clients() {
   };
 }
 
+// DEPLOYMENT=99901-v1 points the tools at an earlier deployment, to settle its last markets
+const OLD = process.env.DEPLOYMENT || '';
 export function deployment() {
-  const f = new URL(`../deployments/${CHAIN_ID}.json`, here);
+  const f = new URL(`../deployments/${OLD || CHAIN_ID}.json`, here);
   if (!existsSync(f)) throw new Error(`No deployments/${CHAIN_ID}.json yet. Run: npm run deploy`);
   return JSON.parse(readFileSync(f));
 }

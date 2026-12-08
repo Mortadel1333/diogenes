@@ -26,4 +26,4 @@ The three contracts deployed on Elysium (chain 99901) and listed in the README:
 ## Check it yourself
 
 The deployed bytecode is verified on the Elysium explorer, and `verify/` holds the inputs used.
-`cd contracts && forge test` runs the 25 tests, including a fuzz test over 512 random trading histories.
+`cd contracts && forge test` runs the 29 tests, including a fuzz test over 512 random trading histories.

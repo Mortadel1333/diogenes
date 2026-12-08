@@ -15,7 +15,7 @@ import { parseUnits, isAddress, keccak256, toBytes } from 'viem';
 import { describe } from './describe.mjs';
 
 const MAX_SPREAD = 0.05, MIN_MID = 0.005, MAX_MID = 0.995;
-const MAX_IDS = 64, COSIGN_PX = 0.01, COSIGN_S = 20;
+const MAX_IDS = 100, COSIGN_PX = 0.01, COSIGN_S = 20;
 // a book this thin can be pushed around with a few orders: no signature for it
 const DEPTH_BAND = 0.03, MIN_DEPTH = Number(process.env.MIN_DEPTH || 100);
 const TYPES = {
@@ -25,6 +25,7 @@ const TYPES = {
 };
 
 let account, dom;
+let olds = [];
 function signer() {
   if (account) return account;
   const k = (process.env.SIGNER_KEY || '').trim();
@@ -32,16 +33,23 @@ function signer() {
   return (account = privateKeyToAccount(k.startsWith('0x') ? k : '0x' + k));
 }
 
-async function domain(host) {
-  if (dom) return dom;
-  let feed = process.env.FEED, chainId = Number(process.env.CHAIN_ID || 0);
-  if (!feed || !chainId) {
-    const r = await fetch(`${/^(localhost|127\.)/.test(host) ? 'http' : 'https'}://${host}/deployment.json`).catch(() => null);
-    const j = r && r.ok ? await r.json().catch(() => null) : null;
-    feed = feed || j?.feed; chainId = chainId || Number(j?.chainId || 0);
+async function domain(host, feed) {
+  if (!dom) {
+    let cur = process.env.FEED, chainId = Number(process.env.CHAIN_ID || 0), prev = (process.env.PREVIOUS_FEEDS || '').split(',');
+    if (!cur || !chainId) {
+      const r = await fetch(`${/^(localhost|127\.)/.test(host) ? 'http' : 'https'}://${host}/deployment.json`).catch(() => null);
+      const j = r && r.ok ? await r.json().catch(() => null) : null;
+      cur = cur || j?.feed; chainId = chainId || Number(j?.chainId || 0);
+      if (Array.isArray(j?.previousFeeds)) prev = prev.concat(j.previousFeeds);
+    }
+    if (!isAddress(cur || '') || !chainId) throw Object.assign(new Error('The contracts are not deployed yet.'), { code: 503 });
+    dom = { name: 'Diogenes PriceFeed', version: '1', chainId, verifyingContract: cur };
+    // feeds of earlier deployments: their markets still need prices and results until they are settled
+    olds = prev.filter((x) => isAddress(String(x || '').trim())).map((x) => String(x).trim().toLowerCase());
   }
-  if (!isAddress(feed || '') || !chainId) throw Object.assign(new Error('The contracts are not deployed yet.'), { code: 503 });
-  return (dom = { name: 'Diogenes PriceFeed', version: '1', chainId, verifyingContract: feed });
+  if (!feed || feed.toLowerCase() === dom.verifyingContract.toLowerCase()) return dom;
+  if (!olds.includes(feed.toLowerCase())) throw Object.assign(new Error('Unknown price feed.'), { code: 400 });
+  return { ...dom, verifyingContract: feed };
 }
 
 async function hl(body) {
@@ -64,12 +72,12 @@ async function mid(id) {
 const e18 = (x) => parseUnits(x.toFixed(6), 18);
 const parseIds = (s) => [...new Set(String(s || '').split(',').filter((x) => /^\d{1,9}$/.test(x)).map(Number))].sort((a, b) => a - b).slice(0, MAX_IDS);
 
-async function prices(host, ids) {
+async function prices(host, ids, feed) {
   const mids = await Promise.all(ids.map((id) => mid(id).catch(() => null)));
   const ok = ids.map((id, i) => [id, mids[i]]).filter(([, m]) => m != null);
   if (!ok.length) return { ids: [], px: [], observedAt: 0, sigs: [], skipped: ids };
   const msg = { ids: ok.map(([id]) => id), px: ok.map(([, m]) => e18(m)), observedAt: BigInt(Math.floor(Date.now() / 1000)) };
-  const a = signer(), sig = await a.signTypedData({ domain: await domain(host), types: TYPES, primaryType: 'Prices', message: msg });
+  const a = signer(), sig = await a.signTypedData({ domain: await domain(host, feed), types: TYPES, primaryType: 'Prices', message: msg });
   return { ids: msg.ids, px: msg.px.map(String), observedAt: Number(msg.observedAt), sigs: [{ signer: a.address, sig }], skipped: ids.filter((id) => !msg.ids.includes(id)) };
 }
 
@@ -85,12 +93,12 @@ async function cosign(host, body) {
   return { signer: a.address, sig };
 }
 
-async function result(host, id, round) {
+async function result(host, id, round, feed) {
   const s = await hl({ type: 'settledOutcome', outcome: id });
   if (s?.settleFraction == null) return { id, settled: false };
   const fraction = parseUnits(String(s.settleFraction), 18);
   if (fraction < 0n || fraction > 10n ** 18n) throw Object.assign(new Error('Unexpected result from Hyperliquid.'), { code: 502 });
-  const a = signer(), sig = await a.signTypedData({ domain: await domain(host), types: TYPES, primaryType: 'Result', message: { id, fraction, round } });
+  const a = signer(), sig = await a.signTypedData({ domain: await domain(host, feed), types: TYPES, primaryType: 'Result', message: { id, fraction, round } });
   return { id, settled: true, fraction: String(fraction), round, sigs: [{ signer: a.address, sig }] };
 }
 
@@ -124,10 +132,11 @@ export default async function handler(req, res) {
       return send(200, await cosign(host, body));
     }
     if (req.method !== 'GET') return send(405, { error: 'GET or POST.' });
+    const feed = q.get('feed') || undefined; // an earlier deployment's feed, when settling its last markets
     if (q.has('result')) {
       const id = Number(q.get('result')), round = q.get('round') === '1' ? 1 : 0;
       if (!Number.isInteger(id) || id < 0) return send(400, { error: 'Bad outcome id.' });
-      return send(200, await result(host, id, round), 'public, s-maxage=30, max-age=0');
+      return send(200, await result(host, id, round, feed), 'public, s-maxage=30, max-age=0');
     }
     if (q.has('market')) {
       const id = Number(q.get('market')), need = (process.env.LIST_KEY || '').trim();
@@ -138,7 +147,7 @@ export default async function handler(req, res) {
     if (q.has('ids')) {
       const ids = parseIds(q.get('ids'));
       if (!ids.length) return send(400, { error: 'No outcome ids.' });
-      return send(200, await prices(host, ids), 'public, s-maxage=8, max-age=0');
+      return send(200, await prices(host, ids, feed), 'public, s-maxage=8, max-age=0');
     }
     const d = await domain(host);
     return send(200, { signer: signer().address, feed: d.verifyingContract, chainId: d.chainId });

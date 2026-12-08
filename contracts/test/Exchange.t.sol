@@ -15,6 +15,7 @@ interface Vm {
     function assume(bool) external;
     function sign(uint256 pk, bytes32 digest) external returns (uint8 v, bytes32 r, bytes32 s);
     function addr(uint256 pk) external returns (address);
+    function deal(address who, uint256 amount) external;
 }
 
 contract MockUSDC {
@@ -65,6 +66,7 @@ contract ExchangeTest {
     uint32 constant ID = 1480;
     uint32 constant ID2 = 11493;
     uint256 T = 1_800_000_000;
+    uint256 constant BOND = 0.25 ether;
 
     function _warp(uint256 dt) internal {
         T += dt;
@@ -90,6 +92,7 @@ contract ExchangeTest {
             vm.prank(who[i]);
             usdc.approve(address(parlay), type(uint256).max);
         }
+        vm.deal(bob, 10 ether);
         _post(ID, 0.2e18);
         _post(ID2, 0.25e18);
         _create(ID, uint64(T + 30 days), "Barcelona wins the 2026/27 Champions League");
@@ -238,7 +241,7 @@ contract ExchangeTest {
     function test_challengeThenReplacement() public {
         _result(ID, 1e18);
         vm.prank(bob);
-        feed.challenge(ID);
+        feed.challenge{value: BOND}(ID);
         vm.expectRevert(PriceFeed.WrongState.selector);
         feed.finalize(ID);
         // the first-round signature cannot be replayed as the replacement
@@ -253,7 +256,7 @@ contract ExchangeTest {
         feed.postResult(ID, 0, round1);
         vm.prank(bob);
         vm.expectRevert(PriceFeed.WrongState.selector);
-        feed.challenge(ID); // a replacement cannot be challenged
+        feed.challenge{value: BOND}(ID); // a replacement cannot be challenged
         _warp(1 days + 1);
         feed.finalize(ID);
         (bool fin, uint256 f) = feed.outcome(ID);
@@ -531,7 +534,7 @@ contract ExchangeTest {
     function test_lostOwnerKeyCannotBlockSettlement() public {
         _result(ID, 1e18);
         vm.prank(bob);
-        feed.challenge(ID);
+        feed.challenge{value: BOND}(ID);
         bytes memory round1 = _sigResult(ID, 1e18, 1);
         vm.prank(bob);
         vm.expectRevert(PriceFeed.NotOwner.selector);
@@ -620,5 +623,69 @@ contract ExchangeTest {
             require(usdc.balanceOf(treasury) == team, "team fees reach the treasury");
         }
         require(usdc.balanceOf(address(ex)) < 100, "only rounding dust left");
+    }
+
+    receive() external payable {}
+
+    // Reported by @0xRmvd: one market without a fresh price used to freeze every vault deposit and withdrawal.
+    function test_staleMarketNoLongerLocksTheVault() public {
+        vm.prank(alice);
+        ex.buy(ID, true, 5_000e6, type(uint256).max); // the vault now holds No in ID
+        _warp(46); // the price of ID is stale, and nobody can sign a new one
+        uint256 s = ex.sharesOf(lp) / 2;
+        uint256 fair = (s * ex.vaultValue()) / ex.totalShares();
+        uint256 b0 = usdc.balanceOf(lp);
+        vm.prank(lp);
+        ex.withdraw(s); // leaving works
+        uint256 got = usdc.balanceOf(lp) - b0;
+        require(got > 0 && got <= fair, "paid, and never more than a fair share");
+        uint256 rest = ex.sharesOf(lp);
+        vm.prank(lp);
+        ex.withdraw(rest); // all the way out
+        require(ex.sharesOf(lp) == 0, "fully out");
+        vm.prank(bob);
+        vm.expectRevert(OutcomeExchange.Stale.selector);
+        ex.deposit(10_000e6); // entering waits for a price
+        _solvent();
+    }
+
+    // Reported by @0xRmvd: a challenge used to cost only gas, and could delay any settlement by three days.
+    function test_challengeCostsABond() public {
+        _result(ID, 1e18);
+        vm.prank(bob);
+        vm.expectRevert(PriceFeed.BadInput.selector);
+        feed.challenge(ID);
+        vm.prank(bob);
+        vm.expectRevert(PriceFeed.BadInput.selector);
+        feed.challenge{value: BOND - 1}(ID);
+    }
+
+    function test_wrongChallengeLosesItsBond() public {
+        _result(ID, 1e18);
+        vm.prank(bob);
+        feed.challenge{value: BOND}(ID);
+        bytes memory round1 = _sigResult(ID, 1e18, 1);
+        feed.postResult(ID, 1e18, round1); // the replacement confirms the result that was challenged
+        require(feed.bondOwed(address(this)) == BOND && feed.bondOwed(bob) == 0, "the bond goes to the owner");
+        uint256 b = address(this).balance;
+        feed.claimBond();
+        require(address(this).balance - b == BOND, "collected");
+        vm.prank(bob);
+        vm.expectRevert(PriceFeed.BadInput.selector);
+        feed.claimBond();
+    }
+
+    function test_rightChallengeGetsItsBondBack() public {
+        _result(ID, 1e18);
+        vm.prank(bob);
+        feed.challenge{value: BOND}(ID);
+        bytes memory round1 = _sigResult(ID, 0, 1);
+        feed.postResult(ID, 0, round1); // the replacement is different: the challenger was right
+        require(feed.bondOwed(bob) == BOND && feed.bondOwed(address(this)) == 0, "the bond goes back");
+        uint256 b = bob.balance;
+        vm.prank(bob);
+        feed.claimBond();
+        require(bob.balance - b == BOND, "returned");
+        require(address(feed).balance == 0, "nothing left behind");
     }
 }
