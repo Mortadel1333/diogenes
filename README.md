@@ -21,7 +21,7 @@ Yes/No markets on Hyperliquid HIP-4 outcomes, built for Elysium.
 | Parlay | `0x9fc4bc14125824a2c737a9e3d5cc015322f5b4b9` |
 | USDC (collateral) | `0xb47c4C8F73F009CC0C0d3f92B388d13E293F0B65` |
 
-Token: **$DIOGENES** on Elysium, `0x68b66A7914f684D9B15f783931E92d7c2146388A`. This is the only token of the project. It has no role inside the contracts: the exchange runs in USDC.
+Token: **$DIOGENES** on Elysium, `0x68b66A7914f684D9B15f783931E92d7c2146388A`. This is the only token of the project. Traders who hold 1,000,000 $DIOGENES or more get the team's 1% fee refunded in USDC every week; the refund is paid by the team from its own fee with `keeper/rebate.mjs`, and eligibility is checked when the payment runs. The token has no role inside the contracts: the exchange runs in USDC.
 
 App: https://diogenes.fun · X: https://x.com/DiogenesElysium
 
@@ -65,6 +65,14 @@ The signer needs `SIGNER_KEY` in its environment, and `FEED` and `CHAIN_ID` (or 
 ## What you trust
 
 Elysium cannot read HyperCore directly yet, so the signer is trusted to sign what Hyperliquid shows. It cannot touch funds or change rules, and replacing it takes a two-day onchain notice. When Elysium's HyperCore read is live, the feed can read prices itself and the signer goes away. The contracts are not audited.
+
+## Known issues
+
+Two liveness issues were reported privately by @0xRmvd on 8 December 2026. Neither lets anyone take funds. Both are present in the contracts deployed today, which cannot be changed in place: the fixes ship with the next deployment.
+
+**1. One stale market freezes vault deposits and withdrawals (medium).** `OutcomeExchange._nav()` reverts with `Stale()` when the vault holds a position in an open market that has no fresh signed price. The signer refuses to sign a book that is empty, wider than 5¢ or too thin, so such a market can stay stale until it closes, and vault depositors cannot exit during that time. Trading in other markets, splitting, merging and redeeming are not affected. *Until the fix:* treat a vault deposit as money that can be locked until the longest open market closes. *Fix:* a withdrawal will value a market with no fresh price at zero instead of reverting, so leaving is always possible; deposits stay paused while a price is stale.
+
+**2. A free challenge can delay a settlement by up to three days (low).** `PriceFeed.challenge()` costs only gas. After a challenge, only the owner can post the replacement result for three days; that window exists so a leaked signing key cannot be used to answer its own challenge. If the owner does nothing, holders of that market wait up to three more days. *Until the fix:* the team posts the replacement as soon as a challenge appears, which brings the delay back to the normal 24 hours. *Fix:* a challenge will require a bond, lost when the replacement confirms the original result.
 
 Independent project, not affiliated with Hyperliquid, Kinetiq or Elysium. MIT license.
 

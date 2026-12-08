@@ -12,4 +12,5 @@ keeper-address.txt
 signer-address.txt
 raw.txt
 commit-message.txt
+keeper/rebates-*.json
 .vercel/
