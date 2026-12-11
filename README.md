@@ -47,6 +47,8 @@ Diogenes has a public, read-only API, and an MCP server so an AI assistant can u
 | `GET https://www.diogenes.fun/api/markets` | Every market with its question, status, closing time and Yes/No price, plus the vault and the totals. Filters: `?status=open`, `?category=sports`, `?id=1480` |
 | `GET https://www.diogenes.fun/api/quote?id=1480&side=yes&shares=5` | What that trade costs right now, fee included, computed by the contract at the signed HIP-4 price. `&action=sell` for a sale |
 | the same with `&tx=1` | The quote plus the unsigned transactions (approve, then trade). They carry a signed price that expires after 45 seconds |
+| `GET https://www.diogenes.fun/api/leaderboard` | Every wallet that traded, with its volume, trades, parlays and profit or loss, built from the contracts' events. `?sort=pnl` ranks by profit. |
+| `GET https://www.diogenes.fun/m/1480` | The page to share for a market: it carries the question and the Yes/No price for link previews (picture at `/api/card?id=1480`) and sends people to the app. |
 | `POST https://www.diogenes.fun/api/mcp` | A Model Context Protocol server with five tools: `list_markets`, `get_market`, `get_quote`, `prepare_trade`, `get_vault` |
 
 To use it from an MCP client, add `https://www.diogenes.fun/api/mcp` as a remote server. The source is in `api/`.

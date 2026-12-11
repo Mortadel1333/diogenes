@@ -54,6 +54,9 @@ async function signedPrices(host, ids) {
   return { ids: j.ids, px: j.px.map(BigInt), observedAt: BigInt(j.observedAt), sigs };
 }
 
+/** The live deployment and a client to read it with. */
+export async function chain(host) { const d = await deployment(host); return { dep: d, pub }; }
+
 let cache = { at: 0, host: '', data: null };
 /** Everything public about the exchange in one object. Cached for a few seconds. */
 export async function snapshot(host) {

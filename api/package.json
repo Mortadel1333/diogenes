@@ -1,1 +1,1 @@
-{ "name": "diogenes-api", "private": true, "type": "module", "dependencies": { "viem": "^2.21.0" } }
+{ "name": "diogenes-api", "private": true, "type": "module", "dependencies": { "viem": "^2.21.0", "@resvg/resvg-wasm": "^2.6.2" }, "devDependencies": { "esbuild": "^0.25.0" } }
